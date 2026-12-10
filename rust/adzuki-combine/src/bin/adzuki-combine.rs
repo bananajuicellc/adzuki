@@ -1,4 +1,4 @@
-use adzuki_combine::{CandidateMatch, CombineWorkspace, MatchReason, short_path};
+use adzuki_combine::{CandidateMatch, CombineKind, CombineWorkspace, MatchReason, short_path};
 use clap::Parser;
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::{
@@ -13,14 +13,14 @@ use std::path::PathBuf;
 #[derive(Parser)]
 #[command(
     version,
-    about = "Interactively combine pending donor transactions with their clearing deposits"
+    about = "Interactively combine pending income and outstanding check transactions with their clearing entries"
 )]
 struct Cli {
     /// Path to the root Beancount ledger file.
     beancount_path: PathBuf,
 
-    /// Optional exact pending account name to match (defaults to any Assets:*:Pending* account).
-    #[arg(long)]
+    /// Optional exact transient account to filter by (defaults to Assets:*:Pending* and Liabilities:*:Outstanding*).
+    #[arg(long, alias = "account")]
     pending_account: Option<String>,
 }
 
@@ -39,7 +39,7 @@ struct StatusMessage {
 
 struct App {
     workspace: CombineWorkspace,
-    donor_list_state: ListState,
+    tx_list_state: ListState,
     candidate_list_state: ListState,
     current_candidates: Vec<CandidateMatch>,
     status: StatusMessage,
@@ -48,22 +48,22 @@ struct App {
 
 impl App {
     fn new(workspace: CombineWorkspace) -> Self {
-        let mut donor_list_state = ListState::default();
-        if !workspace.pending_donors.is_empty() {
-            donor_list_state.select(Some(0));
+        let mut tx_list_state = ListState::default();
+        if !workspace.pending_txs.is_empty() {
+            tx_list_state.select(Some(0));
         }
 
-        let initial_status = if workspace.pending_donors.is_empty() {
+        let initial_status = if workspace.pending_txs.is_empty() {
             StatusMessage {
                 level: StatusLevel::Info,
-                text: "No pending donor transactions found.".to_string(),
+                text: "No pending/outstanding transactions found.".to_string(),
             }
         } else {
             StatusMessage {
                 level: StatusLevel::Info,
                 text: format!(
-                    "Loaded {} pending donor transaction(s) and {} clearing transaction(s).",
-                    workspace.pending_donors.len(),
+                    "Loaded {} pending/outstanding transaction(s) and {} clearing transaction(s).",
+                    workspace.pending_txs.len(),
                     workspace.clearings.len()
                 ),
             }
@@ -71,7 +71,7 @@ impl App {
 
         let mut app = Self {
             workspace,
-            donor_list_state,
+            tx_list_state,
             candidate_list_state: ListState::default(),
             current_candidates: Vec::new(),
             status: initial_status,
@@ -88,9 +88,9 @@ impl App {
         };
     }
 
-    fn selected_donor_id(&self) -> Option<usize> {
-        let idx = self.donor_list_state.selected()?;
-        self.workspace.pending_donors.get(idx).map(|d| d.id)
+    fn selected_pending_id(&self) -> Option<usize> {
+        let idx = self.tx_list_state.selected()?;
+        self.workspace.pending_txs.get(idx).map(|t| t.id)
     }
 
     fn selected_candidate(&self) -> Option<&CandidateMatch> {
@@ -99,19 +99,19 @@ impl App {
     }
 
     fn refresh_candidates(&mut self) {
-        let Some(donor_id) = self.selected_donor_id() else {
+        let Some(pending_id) = self.selected_pending_id() else {
             self.current_candidates.clear();
             self.candidate_list_state.select(None);
             return;
         };
 
-        if self.workspace.staged_clearing_for(donor_id).is_some() {
+        if self.workspace.staged_clearing_for(pending_id).is_some() {
             self.current_candidates.clear();
             self.candidate_list_state.select(None);
             return;
         }
 
-        self.current_candidates = self.workspace.candidates_for(donor_id);
+        self.current_candidates = self.workspace.candidates_for(pending_id);
         if self.current_candidates.is_empty() {
             self.candidate_list_state.select(None);
         } else {
@@ -123,32 +123,32 @@ impl App {
         }
     }
 
-    fn next_donor(&mut self) {
-        let len = self.workspace.pending_donors.len();
+    fn next_tx(&mut self) {
+        let len = self.workspace.pending_txs.len();
         if len == 0 {
             return;
         }
-        let next = match self.donor_list_state.selected() {
+        let next = match self.tx_list_state.selected() {
             Some(i) => (i + 1).min(len - 1),
             None => 0,
         };
-        if self.donor_list_state.selected() != Some(next) {
-            self.donor_list_state.select(Some(next));
+        if self.tx_list_state.selected() != Some(next) {
+            self.tx_list_state.select(Some(next));
             self.candidate_list_state.select(Some(0));
             self.refresh_candidates();
         }
     }
 
-    fn previous_donor(&mut self) {
-        if self.workspace.pending_donors.is_empty() {
+    fn previous_tx(&mut self) {
+        if self.workspace.pending_txs.is_empty() {
             return;
         }
-        let prev = match self.donor_list_state.selected() {
+        let prev = match self.tx_list_state.selected() {
             Some(i) => i.saturating_sub(1),
             None => 0,
         };
-        if self.donor_list_state.selected() != Some(prev) {
-            self.donor_list_state.select(Some(prev));
+        if self.tx_list_state.selected() != Some(prev) {
+            self.tx_list_state.select(Some(prev));
             self.candidate_list_state.select(Some(0));
             self.refresh_candidates();
         }
@@ -179,16 +179,16 @@ impl App {
     }
 
     fn advance_to_next_unstaged(&mut self) {
-        let len = self.workspace.pending_donors.len();
+        let len = self.workspace.pending_txs.len();
         if len == 0 {
             return;
         }
-        let start = self.donor_list_state.selected().unwrap_or(0);
+        let start = self.tx_list_state.selected().unwrap_or(0);
         for offset in 1..=len {
             let idx = (start + offset) % len;
-            let donor_id = self.workspace.pending_donors[idx].id;
-            if self.workspace.staged_clearing_for(donor_id).is_none() {
-                self.donor_list_state.select(Some(idx));
+            let pending_id = self.workspace.pending_txs[idx].id;
+            if self.workspace.staged_clearing_for(pending_id).is_none() {
+                self.tx_list_state.select(Some(idx));
                 self.candidate_list_state.select(Some(0));
                 self.refresh_candidates();
                 return;
@@ -198,11 +198,11 @@ impl App {
     }
 
     fn toggle_stage_selected(&mut self) {
-        let Some(donor_id) = self.selected_donor_id() else {
+        let Some(pending_id) = self.selected_pending_id() else {
             return;
         };
 
-        if self.workspace.staged_clearing_for(donor_id).is_some() {
+        if self.workspace.staged_clearing_for(pending_id).is_some() {
             self.unstage_selected();
             return;
         }
@@ -210,24 +210,24 @@ impl App {
         let Some(candidate) = self.selected_candidate().cloned() else {
             self.set_status(
                 StatusLevel::Warning,
-                "No candidate clearing transaction available for this donor transaction.",
+                "No candidate clearing transaction available for this transaction.",
             );
             return;
         };
 
-        let donor_label = format!(
+        let tx_label = format!(
             "{} ({})",
-            self.workspace.pending_donors[donor_id].donor_short_name(),
-            self.workspace.pending_donors[donor_id].format_amount()
+            self.workspace.pending_txs[pending_id].counterpart_short_name(),
+            self.workspace.pending_txs[pending_id].format_signed_amount()
         );
         let clearing_date = self.workspace.clearings[candidate.clearing_id].date;
 
-        match self.workspace.stage(donor_id, candidate.clearing_id) {
+        match self.workspace.stage(pending_id, candidate.clearing_id) {
             Ok(()) => {
                 self.set_status(
                     StatusLevel::Success,
                     format!(
-                        "Staged {donor_label} with {clearing_date} deposit ({} staged total). Press 'w' to write.",
+                        "Staged {tx_label} with {clearing_date} clearing ({} staged total). Press 'w' to write.",
                         self.workspace.staged_count()
                     ),
                 );
@@ -240,15 +240,15 @@ impl App {
     }
 
     fn unstage_selected(&mut self) {
-        let Some(donor_id) = self.selected_donor_id() else {
+        let Some(pending_id) = self.selected_pending_id() else {
             return;
         };
-        if self.workspace.unstage_donor(donor_id) {
-            let donor_name = self.workspace.pending_donors[donor_id].donor_short_name();
+        if self.workspace.unstage_pending(pending_id) {
+            let label = self.workspace.pending_txs[pending_id].counterpart_short_name();
             self.set_status(
                 StatusLevel::Info,
                 format!(
-                    "Unstaged {donor_name} ({} staged remaining).",
+                    "Unstaged {label} ({} staged remaining).",
                     self.workspace.staged_count()
                 ),
             );
@@ -287,14 +287,14 @@ impl App {
                 let combined_count = summary.combined_count;
                 match self.workspace.reload() {
                     Ok(()) => {
-                        if self.workspace.pending_donors.is_empty() {
-                            self.donor_list_state.select(None);
+                        if self.workspace.pending_txs.is_empty() {
+                            self.tx_list_state.select(None);
                         } else {
                             let clamped = self
-                                .donor_list_state
+                                .tx_list_state
                                 .selected()
-                                .map_or(0, |i| i.min(self.workspace.pending_donors.len() - 1));
-                            self.donor_list_state.select(Some(clamped));
+                                .map_or(0, |i| i.min(self.workspace.pending_txs.len() - 1));
+                            self.tx_list_state.select(Some(clamped));
                         }
                         self.candidate_list_state.select(Some(0));
                         self.refresh_candidates();
@@ -332,18 +332,18 @@ impl App {
         }
         match self.workspace.reload() {
             Ok(()) => {
-                if self.workspace.pending_donors.is_empty() {
-                    self.donor_list_state.select(None);
+                if self.workspace.pending_txs.is_empty() {
+                    self.tx_list_state.select(None);
                 } else {
-                    self.donor_list_state.select(Some(0));
+                    self.tx_list_state.select(Some(0));
                 }
                 self.candidate_list_state.select(Some(0));
                 self.refresh_candidates();
                 self.set_status(
                     StatusLevel::Info,
                     format!(
-                        "Reloaded: {} pending donor transaction(s), {} clearing transaction(s).",
-                        self.workspace.pending_donors.len(),
+                        "Reloaded: {} pending/outstanding transaction(s), {} clearing transaction(s).",
+                        self.workspace.pending_txs.len(),
                         self.workspace.clearings.len()
                     ),
                 );
@@ -381,8 +381,8 @@ impl App {
             KeyCode::Char('Q') => {
                 self.should_quit = true;
             }
-            KeyCode::Char('j') | KeyCode::Char('n') | KeyCode::Down => self.next_donor(),
-            KeyCode::Char('k') | KeyCode::Char('p') | KeyCode::Up => self.previous_donor(),
+            KeyCode::Char('j') | KeyCode::Char('n') | KeyCode::Down => self.next_tx(),
+            KeyCode::Char('k') | KeyCode::Char('p') | KeyCode::Up => self.previous_tx(),
             KeyCode::Tab | KeyCode::Char(']') | KeyCode::Char('l') | KeyCode::Right => {
                 self.next_candidate()
             }
@@ -419,10 +419,10 @@ impl App {
 
         let columns = Layout::default()
             .direction(Direction::Horizontal)
-            .constraints([Constraint::Percentage(38), Constraint::Percentage(62)])
+            .constraints([Constraint::Percentage(40), Constraint::Percentage(60)])
             .split(root_chunks[0]);
 
-        self.draw_donor_list(frame, columns[0]);
+        self.draw_tx_list(frame, columns[0]);
 
         let right_chunks = Layout::default()
             .direction(Direction::Vertical)
@@ -439,14 +439,14 @@ impl App {
         self.draw_footer(frame, root_chunks[1]);
     }
 
-    fn draw_donor_list(&mut self, frame: &mut Frame, area: ratatui::layout::Rect) {
+    fn draw_tx_list(&mut self, frame: &mut Frame, area: ratatui::layout::Rect) {
         let items: Vec<ListItem> = self
             .workspace
-            .pending_donors
+            .pending_txs
             .iter()
-            .map(|donor| {
+            .map(|tx| {
                 let (badge, badge_style) =
-                    if self.workspace.staged_clearing_for(donor.id).is_some() {
+                    if self.workspace.staged_clearing_for(tx.id).is_some() {
                         (
                             "[STAGED]".to_string(),
                             Style::default()
@@ -454,7 +454,7 @@ impl App {
                                 .add_modifier(Modifier::BOLD),
                         )
                     } else {
-                        let count = self.workspace.candidates_for(donor.id).len();
+                        let count = self.workspace.candidates_for(tx.id).len();
                         match count {
                             0 => ("[0]".to_string(), Style::default().fg(Color::DarkGray)),
                             1 => ("[1]".to_string(), Style::default().fg(Color::Cyan)),
@@ -462,29 +462,30 @@ impl App {
                         }
                     };
 
-                let narration = if donor.narration.is_empty() {
+                let amount_style = match tx.kind {
+                    CombineKind::PendingIncome => Style::default().fg(Color::Green),
+                    CombineKind::OutstandingPayment => Style::default().fg(Color::Magenta),
+                };
+
+                let narration = if tx.narration.is_empty() {
                     String::new()
                 } else {
-                    format!(" — {}", donor.narration)
+                    format!(" — {}", tx.narration)
                 };
 
                 let line = Line::from(vec![
                     Span::styled(format!("{badge:<8} "), badge_style),
-                    Span::raw(format!(
-                        "{} {} {}{}",
-                        donor.date,
-                        donor.donor_short_name(),
-                        donor.format_amount(),
-                        narration
-                    )),
+                    Span::raw(format!("{} {} ", tx.date, tx.counterpart_short_name())),
+                    Span::styled(tx.format_signed_amount(), amount_style),
+                    Span::raw(narration),
                 ]);
                 ListItem::new(line)
             })
             .collect();
 
         let title = format!(
-            "Pending Donor Transactions ({} total, {} staged)",
-            self.workspace.pending_donors.len(),
+            "Pending / Outstanding Transactions ({} total, {} staged)",
+            self.workspace.pending_txs.len(),
             self.workspace.staged_count()
         );
         let list = List::new(items)
@@ -496,18 +497,21 @@ impl App {
                     .add_modifier(Modifier::BOLD),
             )
             .highlight_symbol("> ");
-        frame.render_stateful_widget(list, area, &mut self.donor_list_state);
+        frame.render_stateful_widget(list, area, &mut self.tx_list_state);
     }
 
     fn draw_candidates(&mut self, frame: &mut Frame, area: ratatui::layout::Rect) {
-        let Some(donor_id) = self.selected_donor_id() else {
-            let empty = Paragraph::new("No pending donor transaction selected.")
-                .block(Block::default().borders(Borders::ALL).title("Candidate Clearing Transactions"));
+        let Some(pending_id) = self.selected_pending_id() else {
+            let empty = Paragraph::new("No transaction selected.").block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .title("Candidate Clearing Transactions"),
+            );
             frame.render_widget(empty, area);
             return;
         };
 
-        if let Some(staged_cid) = self.workspace.staged_clearing_for(donor_id) {
+        if let Some(staged_cid) = self.workspace.staged_clearing_for(pending_id) {
             let clearing = &self.workspace.clearings[staged_cid];
             let file_ref = format!(
                 "{}:{}",
@@ -548,7 +552,7 @@ impl App {
 
         if self.current_candidates.is_empty() {
             let empty = Paragraph::new(
-                "No matching unstaged clearing transactions found (same pending account & amount).",
+                "No matching unstaged clearing transactions found (same transient account & amount).",
             )
             .style(Style::default().fg(Color::DarkGray))
             .block(
@@ -571,10 +575,17 @@ impl App {
                     short_path(&clearing.location.path, &self.workspace.root_path),
                     clearing.location.line
                 );
-                let reason_style = match cand.reason {
+                let reason_style = match &cand.reason {
                     MatchReason::ExactDepositDate => Style::default().fg(Color::Green),
                     MatchReason::NearDepositDate(_) => Style::default().fg(Color::Cyan),
-                    MatchReason::OnOrAfterTxDate(_) => Style::default().fg(Color::Yellow),
+                    MatchReason::OnOrAfterTxDate {
+                        shared_keyword: Some(_),
+                        ..
+                    } => Style::default().fg(Color::Green),
+                    MatchReason::OnOrAfterTxDate {
+                        shared_keyword: None,
+                        ..
+                    } => Style::default().fg(Color::Yellow),
                     MatchReason::BeforeTxDate(_) => Style::default().fg(Color::Red),
                 };
                 let desc = match &clearing.payee {
@@ -607,33 +618,40 @@ impl App {
         frame.render_stateful_widget(list, area, &mut self.candidate_list_state);
     }
 
-    fn active_clearing_id(&self, donor_id: usize) -> Option<usize> {
+    fn active_clearing_id(&self, pending_id: usize) -> Option<usize> {
         self.workspace
-            .staged_clearing_for(donor_id)
+            .staged_clearing_for(pending_id)
             .or_else(|| self.selected_candidate().map(|c| c.clearing_id))
     }
 
     fn draw_before_panel(&self, frame: &mut Frame, area: ratatui::layout::Rect) {
         let mut lines: Vec<Line> = Vec::new();
 
-        if let Some(donor_id) = self.selected_donor_id() {
-            let donor = &self.workspace.pending_donors[donor_id];
-            let donor_loc = format!(
+        if let Some(pending_id) = self.selected_pending_id() {
+            let primary = &self.workspace.pending_txs[pending_id];
+            let primary_loc = format!(
                 "{}:{}",
-                short_path(&donor.location.path, &self.workspace.root_path),
-                donor.location.line
+                short_path(&primary.location.path, &self.workspace.root_path),
+                primary.location.line
             );
+            let primary_label = match primary.kind {
+                CombineKind::PendingIncome => "Pending income transaction ",
+                CombineKind::OutstandingPayment => "Outstanding payment transaction ",
+            };
             lines.push(Line::from(vec![
                 Span::styled(
-                    "Donor transaction ",
+                    primary_label,
                     Style::default()
                         .fg(Color::Cyan)
                         .add_modifier(Modifier::BOLD),
                 ),
-                Span::styled(format!("({donor_loc})"), Style::default().fg(Color::DarkGray)),
+                Span::styled(
+                    format!("({primary_loc})"),
+                    Style::default().fg(Color::DarkGray),
+                ),
             ]));
-            for raw_line in donor.raw_text.lines() {
-                let style = if raw_line.contains(&donor.pending_account) {
+            for raw_line in primary.raw_text.lines() {
+                let style = if raw_line.contains(&primary.transient_account) {
                     Style::default().fg(Color::Yellow)
                 } else {
                     Style::default()
@@ -641,7 +659,7 @@ impl App {
                 lines.push(Line::from(Span::styled(raw_line.to_string(), style)));
             }
 
-            if let Some(cid) = self.active_clearing_id(donor_id) {
+            if let Some(cid) = self.active_clearing_id(pending_id) {
                 let clearing = &self.workspace.clearings[cid];
                 let clearing_loc = format!(
                     "{}:{}",
@@ -683,13 +701,30 @@ impl App {
     fn draw_preview_panel(&self, frame: &mut Frame, area: ratatui::layout::Rect) {
         let mut lines: Vec<Line> = Vec::new();
 
-        if let Some(donor_id) = self.selected_donor_id() {
-            if let Some(cid) = self.active_clearing_id(donor_id) {
-                if let Some(combined) = self.workspace.preview_combined(donor_id, cid) {
+        if let Some(pending_id) = self.selected_pending_id() {
+            if let Some(cid) = self.active_clearing_id(pending_id) {
+                if let Some(combined) = self.workspace.preview_combined(pending_id, cid) {
                     let clearing = &self.workspace.clearings[cid];
-                    for raw_line in combined.lines() {
+                    let date_str = clearing.date.to_string();
+                    for (idx, raw_line) in combined.lines().enumerate() {
+                        if idx == 0
+                            && let Some(rest) = raw_line.strip_prefix(&date_str)
+                        {
+                            lines.push(Line::from(vec![
+                                Span::styled(
+                                    date_str.clone(),
+                                    Style::default()
+                                        .fg(Color::Green)
+                                        .add_modifier(Modifier::BOLD),
+                                ),
+                                Span::raw(rest.to_string()),
+                            ]));
+                            continue;
+                        }
                         let trimmed = raw_line.trim_start();
-                        let style = if trimmed.starts_with("posted-date:")
+                        let style = if trimmed.starts_with("donation-date:")
+                            || trimmed.starts_with("expense-date:")
+                            || trimmed.starts_with("bank-description:")
                             || raw_line.contains(&clearing.cleared_account)
                         {
                             Style::default()
@@ -733,7 +768,7 @@ impl App {
 
         let help_line = Line::from(vec![
             Span::styled("j/k", Style::default().add_modifier(Modifier::BOLD)),
-            Span::raw(": Donor  "),
+            Span::raw(": Tx  "),
             Span::styled("Tab/[/]", Style::default().add_modifier(Modifier::BOLD)),
             Span::raw(": Candidate  "),
             Span::styled("Enter/Space", Style::default().add_modifier(Modifier::BOLD)),
@@ -791,37 +826,34 @@ mod tests {
             .expect("should load standalone.beancount");
         let mut app = App::new(ws);
 
-        assert_eq!(app.selected_donor_id(), Some(0));
-        assert_eq!(app.current_candidates.len(), 1);
+        // Index 0 is AFSC outstanding check ($150) with 2 $150 clearing candidates (AFSC ranked #1).
+        assert_eq!(app.selected_pending_id(), Some(0));
+        assert_eq!(app.current_candidates.len(), 2);
 
-        // Press Enter to stage first donor and auto-advance to next unstaged donor.
+        // Cycle candidates with Tab.
+        assert_eq!(app.candidate_list_state.selected(), Some(0));
+        app.handle_key(key(KeyCode::Tab));
+        assert_eq!(app.candidate_list_state.selected(), Some(1));
+        app.handle_key(key(KeyCode::Tab));
+        assert_eq!(app.candidate_list_state.selected(), Some(0));
+
+        // Press Enter to stage AFSC and auto-advance to next unstaged transaction (ComEd).
         app.handle_key(key(KeyCode::Enter));
         assert_eq!(app.workspace.staged_count(), 1);
-        assert_eq!(app.selected_donor_id(), Some(1));
+        assert_eq!(app.selected_pending_id(), Some(1));
+        // ComEd now has only 1 remaining $150 clearing candidate.
+        assert_eq!(app.current_candidates.len(), 1);
 
         // Attempting to quit with 'q' warns instead of quitting while staged items exist.
         app.handle_key(key(KeyCode::Char('q')));
         assert!(!app.should_quit);
         assert_eq!(app.status.level, StatusLevel::Warning);
 
-        // Navigate back to donor 0 and unstage with 'u'.
+        // Navigate back to index 0 and unstage with 'u'.
         app.handle_key(key(KeyCode::Char('k')));
-        assert_eq!(app.selected_donor_id(), Some(0));
+        assert_eq!(app.selected_pending_id(), Some(0));
         app.handle_key(key(KeyCode::Char('u')));
         assert_eq!(app.workspace.staged_count(), 0);
-
-        // Navigate to ambiguous $50 donor (index 2) and cycle candidates with Tab.
-        app.handle_key(key(KeyCode::Char('j')));
-        app.handle_key(key(KeyCode::Char('j')));
-        assert_eq!(app.selected_donor_id(), Some(2));
-        assert_eq!(app.current_candidates.len(), 2);
-        assert_eq!(app.candidate_list_state.selected(), Some(0));
-
-        app.handle_key(key(KeyCode::Tab));
-        assert_eq!(app.candidate_list_state.selected(), Some(1));
-
-        app.handle_key(key(KeyCode::Tab));
-        assert_eq!(app.candidate_list_state.selected(), Some(0));
 
         // Quitting with 'q' succeeds when nothing is staged.
         app.handle_key(key(KeyCode::Char('q')));

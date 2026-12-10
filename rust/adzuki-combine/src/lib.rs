@@ -12,6 +12,18 @@ use std::path::{Path, PathBuf};
 
 pub use rewrite::{FileModification, build_file_modifications, render_combined_transaction};
 
+/// Whether a pending/clearing pair represents incoming pending deposits or
+/// outgoing outstanding checks/payments.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CombineKind {
+    /// Incoming funds: `Assets:*:Pending*` (+amount) cleared by
+    /// `Assets:*:Pending*` (-amount) -> cleared `Assets:*` (+amount).
+    PendingIncome,
+    /// Outgoing payments/checks: `Liabilities:*:Outstanding*` (-amount) cleared by
+    /// cleared `Assets:*` (-amount) -> `Liabilities:*:Outstanding*` (+amount).
+    OutstandingPayment,
+}
+
 /// Exact source file location of a Beancount directive.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SourceLocation {
@@ -22,32 +34,52 @@ pub struct SourceLocation {
     pub line: usize,
 }
 
-/// A donor transaction that deposits into a pending account (e.g. `PendingChecking`).
+/// A primary transaction using a transient pending/outstanding account
+/// (e.g. a donor deposit into `Assets:*:PendingChecking`, or an expense/check
+/// credited to `Liabilities:*:OutstandingChecking`).
 #[derive(Debug, Clone)]
-pub struct PendingDonorTx {
+pub struct PendingTx {
     pub id: usize,
+    pub kind: CombineKind,
     pub date: NaiveDate,
     pub deposit_date: Option<NaiveDate>,
     pub payee: Option<String>,
     pub narration: String,
-    pub donor_account: String,
-    pub pending_account: String,
+    /// Primary counterpart account (e.g. `Income:Donor:LiangJulie` or
+    /// `Expenses:ContributionsToOthers:AFSC`).
+    pub counterpart_account: String,
+    /// Transient account to be replaced by the cleared account.
+    pub transient_account: String,
+    /// Positive magnitude of the pending/outstanding amount.
     pub amount: Decimal,
     pub currency: String,
     pub location: SourceLocation,
     pub raw_text: String,
-    /// Byte offset of the pending posting relative to `location.span.start`.
-    pub(crate) pending_posting_rel_offset: Option<usize>,
+    /// Byte offset of the transient posting relative to `location.span.start`.
+    pub(crate) transient_posting_rel_offset: Option<usize>,
     /// Byte offset of the first posting relative to `location.span.start`.
     pub(crate) first_posting_rel_offset: Option<usize>,
 }
 
-impl PendingDonorTx {
-    /// Short donor identifier without the `Income:Donor:` prefix.
-    pub fn donor_short_name(&self) -> &str {
-        self.donor_account
-            .strip_prefix("Income:Donor:")
-            .unwrap_or(&self.donor_account)
+impl PendingTx {
+    /// Compact label for the counterpart account (e.g. `LiangJulie` or `AFSC`).
+    pub fn counterpart_short_name(&self) -> &str {
+        if let Some(donor) = self.counterpart_account.strip_prefix("Income:Donor:") {
+            return donor;
+        }
+        self.counterpart_account
+            .rsplit(':')
+            .next()
+            .unwrap_or(&self.counterpart_account)
+    }
+
+    /// Format amount with sign reflecting cash flow direction (`+$20` vs `-$150`).
+    pub fn format_signed_amount(&self) -> String {
+        let sign = match self.kind {
+            CombineKind::PendingIncome => "+",
+            CombineKind::OutstandingPayment => "-",
+        };
+        format!("{sign}{}", format_amount(self.amount, &self.currency))
     }
 
     pub fn format_amount(&self) -> String {
@@ -55,15 +87,18 @@ impl PendingDonorTx {
     }
 }
 
-/// A 1-to-1 clearing transaction transferring from a pending account to a cleared asset account.
+/// A 1-to-1 clearing transaction transferring between a transient account
+/// (`Assets:*:Pending*` or `Liabilities:*:Outstanding*`) and a cleared `Assets:*` account.
 #[derive(Debug, Clone)]
 pub struct ClearingTx {
     pub id: usize,
+    pub kind: CombineKind,
     pub date: NaiveDate,
     pub payee: Option<String>,
     pub narration: String,
-    pub pending_account: String,
+    pub transient_account: String,
     pub cleared_account: String,
+    /// Positive magnitude of the cleared transfer.
     pub amount: Decimal,
     pub currency: String,
     pub location: SourceLocation,
@@ -74,47 +109,88 @@ impl ClearingTx {
     pub fn format_amount(&self) -> String {
         format_amount(self.amount, &self.currency)
     }
+
+    /// Combined bank statement description from payee and/or narration for the
+    /// `bank-description` metadata field.
+    pub fn bank_description(&self) -> Option<String> {
+        let payee = self
+            .payee
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let narration = self.narration.trim();
+        match (payee, narration.is_empty()) {
+            (Some(p), false) => Some(format!("{p} - {narration}")),
+            (Some(p), true) => Some(p.to_string()),
+            (None, false) => Some(narration.to_string()),
+            (None, true) => None,
+        }
+    }
 }
 
-/// Describes how closely a clearing transaction matches a pending donor transaction.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Describes how closely a clearing transaction matches a pending/outstanding transaction.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MatchReason {
-    /// Clearing date exactly equals the donor transaction's `deposit-date` metadata.
+    /// Clearing date exactly equals the primary transaction's `deposit-date` metadata.
     ExactDepositDate,
-    /// Donor transaction has `deposit-date`, and clearing date is `delta_days` away
+    /// Primary transaction has `deposit-date`, and clearing date is `delta_days` away
     /// (positive = posted after deposit-date, negative = before).
     NearDepositDate(i64),
-    /// No `deposit-date` metadata; clearing date is on or after the donor transaction date.
-    OnOrAfterTxDate(i64),
-    /// Clearing date is before the donor transaction date (unusual).
+    /// Clearing date is on or after the primary transaction date, with an
+    /// optional shared keyword/check-number match between descriptions.
+    OnOrAfterTxDate {
+        days: i64,
+        shared_keyword: Option<String>,
+    },
+    /// Clearing date is before the primary transaction date (unusual).
     BeforeTxDate(i64),
 }
 
 impl MatchReason {
     /// Sort key where smaller values represent stronger matches.
-    fn rank_key(self) -> (u8, i64) {
+    fn rank_key(&self) -> (u8, u8, i64) {
         match self {
-            Self::ExactDepositDate => (0, 0),
-            Self::NearDepositDate(d) if d >= 0 => (1, d),
-            Self::NearDepositDate(d) => (2, d.abs()),
-            Self::OnOrAfterTxDate(d) => (3, d),
-            Self::BeforeTxDate(d) => (4, d.abs()),
+            Self::ExactDepositDate => (0, 0, 0),
+            Self::NearDepositDate(d) if *d >= 0 => (1, 0, *d),
+            Self::NearDepositDate(d) => (2, 0, d.abs()),
+            Self::OnOrAfterTxDate {
+                days,
+                shared_keyword,
+            } => {
+                let kw_rank = if shared_keyword.is_some() { 0 } else { 1 };
+                (3, kw_rank, *days)
+            }
+            Self::BeforeTxDate(d) => (4, 0, d.abs()),
         }
     }
 
-    pub fn label(self) -> String {
+    pub fn label(&self) -> String {
         match self {
             Self::ExactDepositDate => "exact deposit-date".to_string(),
-            Self::NearDepositDate(d) if d > 0 => format!("deposit-date +{d}d"),
+            Self::NearDepositDate(d) if *d > 0 => format!("deposit-date +{d}d"),
             Self::NearDepositDate(d) => format!("deposit-date {d}d"),
-            Self::OnOrAfterTxDate(0) => "same day as check".to_string(),
-            Self::OnOrAfterTxDate(d) => format!("+{d}d after check"),
-            Self::BeforeTxDate(d) => format!("WARN: {d}d before check"),
+            Self::OnOrAfterTxDate {
+                days: 0,
+                shared_keyword: Some(kw),
+            } => format!("same day, matches \"{kw}\""),
+            Self::OnOrAfterTxDate {
+                days: 0,
+                shared_keyword: None,
+            } => "same day".to_string(),
+            Self::OnOrAfterTxDate {
+                days,
+                shared_keyword: Some(kw),
+            } => format!("+{days}d, matches \"{kw}\""),
+            Self::OnOrAfterTxDate {
+                days,
+                shared_keyword: None,
+            } => format!("+{days}d"),
+            Self::BeforeTxDate(d) => format!("WARN: {d}d before tx"),
         }
     }
 }
 
-/// A candidate clearing transaction for a given pending donor transaction.
+/// A candidate clearing transaction for a given pending/outstanding transaction.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CandidateMatch {
     pub clearing_id: usize,
@@ -128,26 +204,23 @@ pub struct ApplySummary {
     pub modified_files: Vec<PathBuf>,
 }
 
-/// Workspace holding loaded pending donor transactions, clearing transactions,
+/// Workspace holding loaded pending/outstanding transactions, clearing transactions,
 /// and staged combine pairs.
 #[derive(Debug)]
 pub struct CombineWorkspace {
     pub root_path: PathBuf,
-    pub pending_account_filter: Option<String>,
-    pub pending_donors: Vec<PendingDonorTx>,
+    pub account_filter: Option<String>,
+    pub pending_txs: Vec<PendingTx>,
     pub clearings: Vec<ClearingTx>,
     pub file_sources: HashMap<usize, (PathBuf, String)>,
-    /// Staged `(donor_id, clearing_id)` pairs awaiting write.
+    /// Staged `(pending_id, clearing_id)` pairs awaiting write.
     staged: Vec<(usize, usize)>,
 }
 
 impl CombineWorkspace {
     /// Load a Beancount ledger (including `include`d files) and extract all
-    /// pending donor transactions and 1-to-1 clearing transactions.
-    pub fn from_beancount(
-        path: PathBuf,
-        pending_account_filter: Option<String>,
-    ) -> Result<Self> {
+    /// pending/outstanding transactions and 1-to-1 clearing transactions.
+    pub fn from_beancount(path: PathBuf, account_filter: Option<String>) -> Result<Self> {
         let result = Loader::new().load(&path)?;
 
         // Fail loudly if any file had parse errors so we never rewrite broken syntax.
@@ -167,7 +240,7 @@ impl CombineWorkspace {
             file_sources.insert(sf.id, (sf.path.clone(), sf.source.to_string()));
         }
 
-        let mut pending_donors = Vec::new();
+        let mut pending_txs = Vec::new();
         let mut clearings = Vec::new();
 
         for spanned in &result.directives {
@@ -189,33 +262,27 @@ impl CombineWorkspace {
             };
             let raw_text = sf.span_text(&trimmed).to_string();
 
-            if let Some(donor) = extract_pending_donor(
-                tx,
-                &location,
-                &raw_text,
-                pending_account_filter.as_deref(),
-            ) {
-                pending_donors.push(donor);
-            } else if let Some(clearing) = extract_clearing(
-                tx,
-                &location,
-                &raw_text,
-                pending_account_filter.as_deref(),
-            ) {
+            if let Some(clearing) =
+                extract_clearing(tx, &location, &raw_text, account_filter.as_deref())
+            {
                 clearings.push(clearing);
+            } else if let Some(pending) =
+                extract_pending(tx, &location, &raw_text, account_filter.as_deref())
+            {
+                pending_txs.push(pending);
             }
         }
 
         // Sort chronologically, breaking ties by file path and line number.
-        pending_donors.sort_by(|a, b| {
+        pending_txs.sort_by(|a, b| {
             (a.date, &a.location.path, a.location.line).cmp(&(
                 b.date,
                 &b.location.path,
                 b.location.line,
             ))
         });
-        for (idx, donor) in pending_donors.iter_mut().enumerate() {
-            donor.id = idx;
+        for (idx, tx) in pending_txs.iter_mut().enumerate() {
+            tx.id = idx;
         }
 
         clearings.sort_by(|a, b| {
@@ -231,8 +298,8 @@ impl CombineWorkspace {
 
         Ok(Self {
             root_path: path,
-            pending_account_filter,
-            pending_donors,
+            account_filter,
+            pending_txs,
             clearings,
             file_sources,
             staged: Vec::new(),
@@ -241,8 +308,7 @@ impl CombineWorkspace {
 
     /// Reload the ledger from disk, clearing all staged pairs.
     pub fn reload(&mut self) -> Result<()> {
-        let reloaded =
-            Self::from_beancount(self.root_path.clone(), self.pending_account_filter.clone())?;
+        let reloaded = Self::from_beancount(self.root_path.clone(), self.account_filter.clone())?;
         *self = reloaded;
         Ok(())
     }
@@ -255,63 +321,64 @@ impl CombineWorkspace {
         self.staged.len()
     }
 
-    pub fn staged_clearing_for(&self, donor_id: usize) -> Option<usize> {
+    pub fn staged_clearing_for(&self, pending_id: usize) -> Option<usize> {
         self.staged
             .iter()
-            .find_map(|&(d, c)| if d == donor_id { Some(c) } else { None })
+            .find_map(|&(p, c)| if p == pending_id { Some(c) } else { None })
     }
 
     pub fn is_clearing_staged(&self, clearing_id: usize) -> bool {
         self.staged.iter().any(|&(_, c)| c == clearing_id)
     }
 
-    /// Stage a `(donor_id, clearing_id)` pair to be combined.
-    pub fn stage(&mut self, donor_id: usize, clearing_id: usize) -> Result<()> {
-        if donor_id >= self.pending_donors.len() {
-            bail!("Invalid donor transaction id {donor_id}");
+    /// Stage a `(pending_id, clearing_id)` pair to be combined.
+    pub fn stage(&mut self, pending_id: usize, clearing_id: usize) -> Result<()> {
+        if pending_id >= self.pending_txs.len() {
+            bail!("Invalid pending transaction id {pending_id}");
         }
         if clearing_id >= self.clearings.len() {
             bail!("Invalid clearing transaction id {clearing_id}");
         }
-        if self.staged_clearing_for(donor_id).is_some() {
-            bail!("Donor transaction is already staged");
+        if self.staged_clearing_for(pending_id).is_some() {
+            bail!("Transaction is already staged");
         }
         if self.is_clearing_staged(clearing_id) {
-            bail!("Clearing transaction is already staged with another donor transaction");
+            bail!("Clearing transaction is already staged with another transaction");
         }
 
-        let donor = &self.pending_donors[donor_id];
+        let primary = &self.pending_txs[pending_id];
         let clearing = &self.clearings[clearing_id];
-        if donor.pending_account != clearing.pending_account
-            || donor.amount != clearing.amount
-            || donor.currency != clearing.currency
+        if primary.kind != clearing.kind
+            || primary.transient_account != clearing.transient_account
+            || primary.amount != clearing.amount
+            || primary.currency != clearing.currency
         {
             bail!(
                 "Cannot combine mismatched transactions: {} {} ({}) vs {} {} ({})",
-                donor.amount,
-                donor.currency,
-                donor.pending_account,
+                primary.amount,
+                primary.currency,
+                primary.transient_account,
                 clearing.amount,
                 clearing.currency,
-                clearing.pending_account
+                clearing.transient_account
             );
         }
 
-        self.staged.push((donor_id, clearing_id));
+        self.staged.push((pending_id, clearing_id));
         Ok(())
     }
 
-    /// Remove a donor transaction from the staged list. Returns true if it was staged.
-    pub fn unstage_donor(&mut self, donor_id: usize) -> bool {
+    /// Remove a pending transaction from the staged list. Returns true if it was staged.
+    pub fn unstage_pending(&mut self, pending_id: usize) -> bool {
         let before = self.staged.len();
-        self.staged.retain(|&(d, _)| d != donor_id);
+        self.staged.retain(|&(p, _)| p != pending_id);
         self.staged.len() != before
     }
 
     /// Return all available (unstaged) candidate clearing transactions matching
-    /// `donor_id`, sorted from strongest match to weakest.
-    pub fn candidates_for(&self, donor_id: usize) -> Vec<CandidateMatch> {
-        let Some(donor) = self.pending_donors.get(donor_id) else {
+    /// `pending_id`, sorted from strongest match to weakest.
+    pub fn candidates_for(&self, pending_id: usize) -> Vec<CandidateMatch> {
+        let Some(primary) = self.pending_txs.get(pending_id) else {
             return Vec::new();
         };
 
@@ -320,13 +387,14 @@ impl CombineWorkspace {
             .iter()
             .filter(|c| {
                 !self.is_clearing_staged(c.id)
-                    && c.pending_account == donor.pending_account
-                    && c.amount == donor.amount
-                    && c.currency == donor.currency
+                    && c.kind == primary.kind
+                    && c.transient_account == primary.transient_account
+                    && c.amount == primary.amount
+                    && c.currency == primary.currency
             })
             .map(|c| CandidateMatch {
                 clearing_id: c.id,
-                reason: classify_match(donor, c),
+                reason: classify_match(primary, c),
             })
             .collect();
 
@@ -337,24 +405,23 @@ impl CombineWorkspace {
         matches
     }
 
-    /// Auto-stage every unstaged donor transaction that has a strictly unique,
+    /// Auto-stage every unstaged transaction that has a strictly unique,
     /// unambiguous 1-to-1 `ExactDepositDate` match (meaning only one clearing
-    /// transaction matches that donor's `deposit-date`+amount+account, AND no
-    /// other unstaged donor transaction also has that clearing transaction as an
-    /// `ExactDepositDate` match).
+    /// transaction matches that transaction's `deposit-date`+amount+account,
+    /// AND no other unstaged transaction also claims that clearing transaction
+    /// as an `ExactDepositDate` match).
     ///
     /// Returns the number of newly staged pairs.
     pub fn auto_stage_exact_matches(&mut self) -> usize {
-        // Count how many unstaged donors claim each clearing_id as an ExactDepositDate match.
         let mut exact_claims_per_clearing: HashMap<usize, Vec<usize>> = HashMap::new();
-        let mut exact_matches_per_donor: HashMap<usize, Vec<usize>> = HashMap::new();
+        let mut exact_matches_per_pending: HashMap<usize, Vec<usize>> = HashMap::new();
 
-        for donor in &self.pending_donors {
-            if self.staged_clearing_for(donor.id).is_some() {
+        for primary in &self.pending_txs {
+            if self.staged_clearing_for(primary.id).is_some() {
                 continue;
             }
             let exact: Vec<usize> = self
-                .candidates_for(donor.id)
+                .candidates_for(primary.id)
                 .into_iter()
                 .filter(|m| m.reason == MatchReason::ExactDepositDate)
                 .map(|m| m.clearing_id)
@@ -363,18 +430,18 @@ impl CombineWorkspace {
                 exact_claims_per_clearing
                     .entry(cid)
                     .or_default()
-                    .push(donor.id);
+                    .push(primary.id);
             }
             if !exact.is_empty() {
-                exact_matches_per_donor.insert(donor.id, exact);
+                exact_matches_per_pending.insert(primary.id, exact);
             }
         }
 
         let mut to_stage = Vec::new();
         let mut claimed_clearings = HashSet::new();
 
-        for donor in &self.pending_donors {
-            let Some(exact_cids) = exact_matches_per_donor.get(&donor.id) else {
+        for primary in &self.pending_txs {
+            let Some(exact_cids) = exact_matches_per_pending.get(&primary.id) else {
                 continue;
             };
             if exact_cids.len() != 1 {
@@ -386,32 +453,32 @@ impl CombineWorkspace {
                 .is_some_and(|claimants| claimants.len() == 1)
                 && claimed_clearings.insert(cid)
             {
-                to_stage.push((donor.id, cid));
+                to_stage.push((primary.id, cid));
             }
         }
 
         let mut count = 0;
-        for (donor_id, clearing_id) in to_stage {
-            if self.stage(donor_id, clearing_id).is_ok() {
+        for (pending_id, clearing_id) in to_stage {
+            if self.stage(pending_id, clearing_id).is_ok() {
                 count += 1;
             }
         }
         count
     }
 
-    /// Preview the combined transaction text for a donor + clearing pair.
-    pub fn preview_combined(&self, donor_id: usize, clearing_id: usize) -> Option<String> {
-        let donor = self.pending_donors.get(donor_id)?;
+    /// Preview the combined transaction text for a primary + clearing pair.
+    pub fn preview_combined(&self, pending_id: usize, clearing_id: usize) -> Option<String> {
+        let primary = self.pending_txs.get(pending_id)?;
         let clearing = self.clearings.get(clearing_id)?;
-        Some(render_combined_transaction(donor, clearing))
+        Some(render_combined_transaction(primary, clearing))
     }
 
     /// Compute and syntax-validate all file modifications for the currently staged pairs.
     pub fn plan_modifications(&self) -> Result<Vec<FileModification>> {
-        let pairs: Vec<(&PendingDonorTx, &ClearingTx)> = self
+        let pairs: Vec<(&PendingTx, &ClearingTx)> = self
             .staged
             .iter()
-            .map(|&(d, c)| (&self.pending_donors[d], &self.clearings[c]))
+            .map(|&(p, c)| (&self.pending_txs[p], &self.clearings[c]))
             .collect();
         build_file_modifications(&pairs, &self.file_sources)
     }
@@ -461,15 +528,34 @@ pub fn short_path(path: &Path, root_path: &Path) -> String {
         .unwrap_or_else(|| path.display().to_string())
 }
 
-fn is_pending_account(account: &str, filter: Option<&str>) -> bool {
+fn classify_transient_account(account: &str, filter: Option<&str>) -> Option<CombineKind> {
     if let Some(exact) = filter {
-        account == exact
+        if account != exact {
+            return None;
+        }
+        if account.starts_with("Liabilities:") {
+            Some(CombineKind::OutstandingPayment)
+        } else if account.starts_with("Assets:") {
+            Some(CombineKind::PendingIncome)
+        } else {
+            None
+        }
+    } else if account.starts_with("Assets:")
+        && account
+            .split(':')
+            .skip(1)
+            .any(|seg| seg.starts_with("Pending"))
+    {
+        Some(CombineKind::PendingIncome)
+    } else if account.starts_with("Liabilities:")
+        && account
+            .split(':')
+            .skip(1)
+            .any(|seg| seg.starts_with("Outstanding"))
+    {
+        Some(CombineKind::OutstandingPayment)
     } else {
-        account.starts_with("Assets:")
-            && account
-                .split(':')
-                .skip(1)
-                .any(|seg| seg.starts_with("Pending"))
+        None
     }
 }
 
@@ -477,8 +563,42 @@ fn days_between(from: NaiveDate, to: NaiveDate) -> i64 {
     from.until(to).map_or(0, |span| i64::from(span.get_days()))
 }
 
-fn classify_match(donor: &PendingDonorTx, clearing: &ClearingTx) -> MatchReason {
-    if let Some(deposit_date) = donor.deposit_date {
+const KEYWORD_STOPWORDS: &[&str] = &[
+    "check", "cleared", "mobile", "deposit", "online", "pymt", "payment", "bill", "pay", "acct",
+    "from", "with", "that", "this", "for", "and", "the", "number", "confirmation", "transfer",
+    "bank", "fifth", "third",
+];
+
+fn extract_keywords(text: &str) -> Vec<String> {
+    text.split(|c: char| !c.is_alphanumeric())
+        .filter(|tok| tok.len() >= 3)
+        .map(|tok| tok.to_ascii_lowercase())
+        .filter(|tok| !KEYWORD_STOPWORDS.contains(&tok.as_str()))
+        .collect()
+}
+
+fn find_shared_keyword(primary: &PendingTx, clearing: &ClearingTx) -> Option<String> {
+    let mut primary_tokens: HashSet<String> = HashSet::new();
+    primary_tokens.extend(extract_keywords(&primary.narration));
+    if let Some(payee) = &primary.payee {
+        primary_tokens.extend(extract_keywords(payee));
+    }
+    primary_tokens.extend(extract_keywords(primary.counterpart_short_name()));
+
+    let mut clearing_tokens = extract_keywords(&clearing.narration);
+    if let Some(payee) = &clearing.payee {
+        clearing_tokens.extend(extract_keywords(payee));
+    }
+
+    // Prefer the longest shared keyword (e.g. a check number or org acronym).
+    clearing_tokens
+        .into_iter()
+        .filter(|tok| primary_tokens.contains(tok))
+        .max_by_key(|tok| tok.len())
+}
+
+fn classify_match(primary: &PendingTx, clearing: &ClearingTx) -> MatchReason {
+    if let Some(deposit_date) = primary.deposit_date {
         let delta = days_between(deposit_date, clearing.date);
         if delta == 0 {
             MatchReason::ExactDepositDate
@@ -486,9 +606,12 @@ fn classify_match(donor: &PendingDonorTx, clearing: &ClearingTx) -> MatchReason 
             MatchReason::NearDepositDate(delta)
         }
     } else {
-        let delta = days_between(donor.date, clearing.date);
+        let delta = days_between(primary.date, clearing.date);
         if delta >= 0 {
-            MatchReason::OnOrAfterTxDate(delta)
+            MatchReason::OnOrAfterTxDate {
+                days: delta,
+                shared_keyword: find_shared_keyword(primary, clearing),
+            }
         } else {
             MatchReason::BeforeTxDate(delta)
         }
@@ -535,41 +658,68 @@ fn resolve_posting_amount(postings: &[Spanned<Posting>], idx: usize) -> Option<A
     currency.map(|c| Amount::new(-sum, c))
 }
 
-fn extract_pending_donor(
+fn extract_pending(
     tx: &Transaction,
     location: &SourceLocation,
     raw_text: &str,
-    pending_account_filter: Option<&str>,
-) -> Option<PendingDonorTx> {
-    let donor_account = tx
-        .postings
-        .iter()
-        .find(|p| p.value.account.starts_with("Income:Donor:"))?
-        .value
-        .account
-        .to_string();
-
-    // Find all postings targeting a pending account.
-    let pending_indices: Vec<usize> = tx
+    account_filter: Option<&str>,
+) -> Option<PendingTx> {
+    // Find all postings targeting a transient pending/outstanding account.
+    let transient_postings: Vec<(usize, CombineKind)> = tx
         .postings
         .iter()
         .enumerate()
-        .filter(|(_, p)| is_pending_account(p.value.account.as_str(), pending_account_filter))
-        .map(|(i, _)| i)
+        .filter_map(|(i, p)| {
+            classify_transient_account(p.value.account.as_str(), account_filter).map(|k| (i, k))
+        })
         .collect();
 
-    if pending_indices.len() != 1 {
+    if transient_postings.len() != 1 {
         return None;
     }
 
-    let pending_idx = pending_indices[0];
-    let amount = resolve_posting_amount(&tx.postings, pending_idx)?;
-    if amount.number <= Decimal::ZERO {
-        return None;
-    }
+    let (transient_idx, kind) = transient_postings[0];
+    let amount = resolve_posting_amount(&tx.postings, transient_idx)?;
 
-    let pending_posting = &tx.postings[pending_idx];
-    let pending_posting_rel_offset = pending_posting
+    let counterpart_account = match kind {
+        CombineKind::PendingIncome => {
+            // Pending income must deposit positive funds into the pending asset account
+            // and originate from an Income:Donor:* account.
+            if amount.number <= Decimal::ZERO {
+                return None;
+            }
+            tx.postings
+                .iter()
+                .find(|p| p.value.account.starts_with("Income:Donor:"))?
+                .value
+                .account
+                .to_string()
+        }
+        CombineKind::OutstandingPayment => {
+            // Outstanding check/payment credits (negative amount) the outstanding
+            // liability account; counterpart is typically Expenses:* (or any non-transient posting).
+            if amount.number >= Decimal::ZERO {
+                return None;
+            }
+            tx.postings
+                .iter()
+                .enumerate()
+                .find(|(i, p)| *i != transient_idx && p.value.account.starts_with("Expenses:"))
+                .or_else(|| {
+                    tx.postings
+                        .iter()
+                        .enumerate()
+                        .find(|(i, _)| *i != transient_idx)
+                })?
+                .1
+                .value
+                .account
+                .to_string()
+        }
+    };
+
+    let transient_posting = &tx.postings[transient_idx];
+    let transient_posting_rel_offset = transient_posting
         .span
         .start
         .checked_sub(location.span.start);
@@ -578,19 +728,20 @@ fn extract_pending_donor(
         .first()
         .and_then(|p| p.span.start.checked_sub(location.span.start));
 
-    Some(PendingDonorTx {
+    Some(PendingTx {
         id: 0,
+        kind,
         date: tx.date,
         deposit_date: extract_deposit_date(tx),
         payee: tx.payee.as_ref().map(|p| p.to_string()),
         narration: tx.narration.to_string(),
-        donor_account,
-        pending_account: pending_posting.value.account.to_string(),
-        amount: amount.number,
+        counterpart_account,
+        transient_account: transient_posting.value.account.to_string(),
+        amount: amount.number.abs(),
         currency: amount.currency.to_string(),
         location: location.clone(),
         raw_text: raw_text.to_string(),
-        pending_posting_rel_offset,
+        transient_posting_rel_offset,
         first_posting_rel_offset,
     })
 }
@@ -599,26 +750,19 @@ fn extract_clearing(
     tx: &Transaction,
     location: &SourceLocation,
     raw_text: &str,
-    pending_account_filter: Option<&str>,
+    account_filter: Option<&str>,
 ) -> Option<ClearingTx> {
-    // Only match simple 1-to-1 transfers (exactly 2 postings, no Income:Donor).
+    // Only match simple 1-to-1 transfers (exactly 2 postings).
     if tx.postings.len() != 2 {
         return None;
     }
-    if tx
-        .postings
-        .iter()
-        .any(|p| p.value.account.starts_with("Income:Donor:"))
-    {
-        return None;
-    }
 
-    let (pending_idx, cleared_idx) = match (
-        is_pending_account(tx.postings[0].value.account.as_str(), pending_account_filter),
-        is_pending_account(tx.postings[1].value.account.as_str(), pending_account_filter),
-    ) {
-        (true, false) => (0, 1),
-        (false, true) => (1, 0),
+    let k0 = classify_transient_account(tx.postings[0].value.account.as_str(), account_filter);
+    let k1 = classify_transient_account(tx.postings[1].value.account.as_str(), account_filter);
+
+    let (transient_idx, cleared_idx, kind) = match (k0, k1) {
+        (Some(k), None) => (0, 1, k),
+        (None, Some(k)) => (1, 0, k),
         _ => return None,
     };
 
@@ -627,26 +771,40 @@ fn extract_clearing(
         return None;
     }
 
-    let pending_amt = resolve_posting_amount(&tx.postings, pending_idx)?;
+    let transient_amt = resolve_posting_amount(&tx.postings, transient_idx)?;
     let cleared_amt = resolve_posting_amount(&tx.postings, cleared_idx)?;
 
-    // Pending account must decrease (negative), cleared asset account must increase by exact opposite.
-    if pending_amt.number >= Decimal::ZERO {
+    if cleared_amt.number != -transient_amt.number || cleared_amt.currency != transient_amt.currency
+    {
         return None;
     }
-    if cleared_amt.number != -pending_amt.number || cleared_amt.currency != pending_amt.currency {
-        return None;
+
+    // Check expected clearing sign direction:
+    // - PendingIncome clears by decreasing Assets:*:Pending* (< 0) and increasing cleared Assets:* (> 0).
+    // - OutstandingPayment clears by increasing Liabilities:*:Outstanding* (> 0) and decreasing cleared Assets:* (< 0).
+    match kind {
+        CombineKind::PendingIncome => {
+            if transient_amt.number >= Decimal::ZERO {
+                return None;
+            }
+        }
+        CombineKind::OutstandingPayment => {
+            if transient_amt.number <= Decimal::ZERO {
+                return None;
+            }
+        }
     }
 
     Some(ClearingTx {
         id: 0,
+        kind,
         date: tx.date,
         payee: tx.payee.as_ref().map(|p| p.to_string()),
         narration: tx.narration.to_string(),
-        pending_account: tx.postings[pending_idx].value.account.to_string(),
+        transient_account: tx.postings[transient_idx].value.account.to_string(),
         cleared_account: cleared_account.to_string(),
-        amount: cleared_amt.number,
-        currency: cleared_amt.currency.to_string(),
+        amount: transient_amt.number.abs(),
+        currency: transient_amt.currency.to_string(),
         location: location.clone(),
         raw_text: raw_text.to_string(),
     })
@@ -666,57 +824,127 @@ mod tests {
     }
 
     #[test]
-    fn test_loads_standalone_donors_and_clearings() {
+    fn test_loads_standalone_donors_outstanding_and_clearings() {
         let ws = CombineWorkspace::from_beancount(get_test_data_path("standalone.beancount"), None)
             .expect("should load standalone.beancount");
 
-        assert_eq!(ws.pending_donors.len(), 5);
-        assert_eq!(ws.clearings.len(), 4);
+        // 5 pending income + 2 outstanding payments = 7 primary transactions
+        assert_eq!(ws.pending_txs.len(), 7);
+        // 4 deposit clearings + 2 check clearings = 6 clearing transactions
+        assert_eq!(ws.clearings.len(), 6);
 
-        // First donor is LiangJulie ($20) with exact deposit-date match.
-        let julie = &ws.pending_donors[0];
-        assert_eq!(julie.donor_account, "Income:Donor:LiangJulie");
-        assert_eq!(julie.amount, Decimal::from(20));
+        // First chronologically: AFSC outstanding check ($150) on 2026-09-30.
+        let afsc = &ws.pending_txs[0];
+        assert_eq!(afsc.kind, CombineKind::OutstandingPayment);
+        assert_eq!(afsc.counterpart_account, "Expenses:ContributionsToOthers:AFSC");
+        assert_eq!(afsc.amount, Decimal::from(150));
+        let afsc_cands = ws.candidates_for(afsc.id);
+        assert_eq!(afsc_cands.len(), 2);
+        // AFSC clearing ranks #1 ahead of another $150 check clearing due to keyword match ("afsc").
+        assert_eq!(
+            afsc_cands[0].reason,
+            MatchReason::OnOrAfterTxDate {
+                days: 6,
+                shared_keyword: Some("afsc".to_string()),
+            }
+        );
+
+        // LiangJulie ($20) on 2026-10-23 with exact deposit-date match.
+        let julie = ws
+            .pending_txs
+            .iter()
+            .find(|t| t.counterpart_account == "Income:Donor:LiangJulie" && t.amount == Decimal::from(20))
+            .unwrap();
+        assert_eq!(julie.kind, CombineKind::PendingIncome);
         let julie_cands = ws.candidates_for(julie.id);
         assert_eq!(julie_cands.len(), 1);
         assert_eq!(julie_cands[0].reason, MatchReason::ExactDepositDate);
 
-        // Second donor is SmithJane ($98.76 net after $1.24 fee), posted 2 days after deposit-date.
-        let jane = &ws.pending_donors[1];
-        assert_eq!(jane.donor_account, "Income:Donor:SmithJane");
+        // SmithJane ($98.76 net after $1.24 fee), posted 2 days after deposit-date.
+        let jane = ws
+            .pending_txs
+            .iter()
+            .find(|t| t.counterpart_account == "Income:Donor:SmithJane")
+            .unwrap();
         assert_eq!(jane.amount, "98.76".parse::<Decimal>().unwrap());
         let jane_cands = ws.candidates_for(jane.id);
         assert_eq!(jane_cands.len(), 1);
         assert_eq!(jane_cands[0].reason, MatchReason::NearDepositDate(2));
 
         // Ambiguous $50 checks each match both $50 deposits, ordered by closest date.
-        let john_cands = ws.candidates_for(ws.pending_donors[2].id);
+        let john = ws
+            .pending_txs
+            .iter()
+            .find(|t| t.counterpart_account == "Income:Donor:DoeJohn")
+            .unwrap();
+        let john_cands = ws.candidates_for(john.id);
         assert_eq!(john_cands.len(), 2);
-        assert_eq!(john_cands[0].reason, MatchReason::OnOrAfterTxDate(4));
-        assert_eq!(john_cands[1].reason, MatchReason::OnOrAfterTxDate(5));
+        assert_eq!(
+            john_cands[0].reason,
+            MatchReason::OnOrAfterTxDate {
+                days: 4,
+                shared_keyword: None,
+            }
+        );
+        assert_eq!(
+            john_cands[1].reason,
+            MatchReason::OnOrAfterTxDate {
+                days: 5,
+                shared_keyword: None,
+            }
+        );
 
         // Unmatched $75 check has 0 candidates.
-        let unmatched_cands = ws.candidates_for(ws.pending_donors[4].id);
-        assert!(unmatched_cands.is_empty());
+        let unmatched = ws
+            .pending_txs
+            .iter()
+            .find(|t| t.amount == Decimal::from(75))
+            .unwrap();
+        assert!(ws.candidates_for(unmatched.id).is_empty());
     }
 
     #[test]
-    fn test_render_combined_matches_user_example() {
+    fn test_render_combined_pending_income_uses_posted_date_and_donation_date() {
         let ws = CombineWorkspace::from_beancount(get_test_data_path("standalone.beancount"), None)
             .expect("should load standalone.beancount");
 
-        let julie = &ws.pending_donors[0];
+        let julie = ws
+            .pending_txs
+            .iter()
+            .find(|t| t.counterpart_account == "Income:Donor:LiangJulie" && t.amount == Decimal::from(20))
+            .unwrap();
         let clearing_id = ws.candidates_for(julie.id)[0].clearing_id;
         let combined = ws
             .preview_combined(julie.id, clearing_id)
             .expect("should preview combined transaction");
 
         let expected = "\
-2026-10-23 * \"check # ***2325\" #acknowledged #cleared
+2026-10-30 * \"check # ***2325\" #acknowledged #cleared
   deposit-date: 2026-10-30
-  posted-date: 2026-10-30
+  donation-date: 2026-10-23
+  bank-description: \"mobile deposit\"
   Income:Donor:LiangJulie -20 USD
   Assets:OperatingFund:FifthThirdBank:Checking 20 USD";
+        assert_eq!(combined, expected);
+    }
+
+    #[test]
+    fn test_render_combined_outstanding_check_matches_user_example() {
+        let ws = CombineWorkspace::from_beancount(get_test_data_path("standalone.beancount"), None)
+            .expect("should load standalone.beancount");
+
+        let afsc = &ws.pending_txs[0];
+        let clearing_id = ws.candidates_for(afsc.id)[0].clearing_id;
+        let combined = ws
+            .preview_combined(afsc.id, clearing_id)
+            .expect("should preview combined transaction");
+
+        let expected = "\
+2026-10-06 * \"AFSC annual contribution FY26, bill pay confirmation number 7B31XO33\" #cleared
+  expense-date: 2026-09-30
+  bank-description: \"AFSC cleared, 5/3 Online Pymt to American F- ACCT\"
+  Expenses:ContributionsToOthers:AFSC 150 USD
+  Assets:OperatingFund:FifthThirdBank:Checking -150 USD";
         assert_eq!(combined, expected);
     }
 
@@ -725,16 +953,21 @@ mod tests {
         let ws = CombineWorkspace::from_beancount(get_test_data_path("standalone.beancount"), None)
             .expect("should load standalone.beancount");
 
-        let jane = &ws.pending_donors[1];
+        let jane = ws
+            .pending_txs
+            .iter()
+            .find(|t| t.counterpart_account == "Income:Donor:SmithJane")
+            .unwrap();
         let clearing_id = ws.candidates_for(jane.id)[0].clearing_id;
         let combined = ws
             .preview_combined(jane.id, clearing_id)
             .expect("should preview combined transaction");
 
         let expected = "\
-2026-10-25 * \"Venmo donation\"
+2026-10-30 * \"Venmo donation\"
     deposit-date: 2026-10-28
-    posted-date: 2026-10-30
+    donation-date: 2026-10-25
+    bank-description: \"Fifth Third - Venmo transfer\"
     Income:Donor:SmithJane                                      -100.00 USD
     Expenses:Fees:Checking                                         1.24 USD
     Assets:OperatingFund:FifthThirdBank:Checking                  98.76 USD";
@@ -742,19 +975,24 @@ mod tests {
     }
 
     #[test]
-    fn test_render_combined_without_deposit_date_inserts_posted_date_after_header() {
+    fn test_render_combined_without_deposit_date_inserts_donation_date_after_header() {
         let ws = CombineWorkspace::from_beancount(get_test_data_path("standalone.beancount"), None)
             .expect("should load standalone.beancount");
 
-        let john = &ws.pending_donors[2];
+        let john = ws
+            .pending_txs
+            .iter()
+            .find(|t| t.counterpart_account == "Income:Donor:DoeJohn")
+            .unwrap();
         let clearing_id = ws.candidates_for(john.id)[0].clearing_id;
         let combined = ws
             .preview_combined(john.id, clearing_id)
             .expect("should preview combined transaction");
 
         let expected = "\
-2026-11-01 * \"check # 3001\"
-  posted-date: 2026-11-05
+2026-11-05 * \"check # 3001\"
+  donation-date: 2026-11-01
+  bank-description: \"mobile deposit\"
   Income:Donor:DoeJohn -50 USD
   Assets:OperatingFund:FifthThirdBank:Checking 50 USD";
         assert_eq!(combined, expected);
@@ -769,8 +1007,13 @@ mod tests {
         let count = ws.auto_stage_exact_matches();
         assert_eq!(count, 1);
         assert_eq!(ws.staged_count(), 1);
-        assert!(ws.staged_clearing_for(0).is_some());
-        assert!(ws.staged_clearing_for(1).is_none());
+        let julie_id = ws
+            .pending_txs
+            .iter()
+            .find(|t| t.counterpart_account == "Income:Donor:LiangJulie" && t.amount == Decimal::from(20))
+            .unwrap()
+            .id;
+        assert!(ws.staged_clearing_for(julie_id).is_some());
     }
 
     #[test]
@@ -808,27 +1051,82 @@ mod tests {
     }
 
     #[test]
-    fn test_staging_removes_clearing_from_other_donors_candidates() {
+    fn test_staging_removes_clearing_from_other_candidates() {
         let mut ws =
             CombineWorkspace::from_beancount(get_test_data_path("standalone.beancount"), None)
                 .expect("should load standalone.beancount");
 
-        let john_id = ws.pending_donors[2].id;
-        let jan_id = ws.pending_donors[3].id;
+        let john_id = ws
+            .pending_txs
+            .iter()
+            .find(|t| t.counterpart_account == "Income:Donor:DoeJohn")
+            .unwrap()
+            .id;
+        let jan_id = ws
+            .pending_txs
+            .iter()
+            .find(|t| t.counterpart_account == "Income:Donor:KowalskiJan")
+            .unwrap()
+            .id;
         assert_eq!(ws.candidates_for(john_id).len(), 2);
         assert_eq!(ws.candidates_for(jan_id).len(), 2);
 
         let first_clearing = ws.candidates_for(john_id)[0].clearing_id;
         ws.stage(john_id, first_clearing).unwrap();
 
-        // Jan now sees only the 1 remaining $50 deposit.
         let remaining = ws.candidates_for(jan_id);
         assert_eq!(remaining.len(), 1);
         assert_ne!(remaining[0].clearing_id, first_clearing);
 
-        // Unstaging restores both candidates.
-        assert!(ws.unstage_donor(john_id));
+        assert!(ws.unstage_pending(john_id));
         assert_eq!(ws.candidates_for(jan_id).len(), 2);
+    }
+
+    #[test]
+    fn test_apply_staged_outstanding_check_and_reload() {
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("outstanding.beancount");
+        let original = "\
+2026-01-01 open Assets:OperatingFund:FifthThirdBank:Checking USD
+2026-01-01 open Liabilities:OperatingFund:FifthThirdBank:OutstandingChecking USD
+2026-01-01 open Expenses:ContributionsToOthers:AFSC USD
+
+2026-09-30 * \"AFSC annual contribution FY26, bill pay confirmation number 7B31XO33\" #cleared
+  Expenses:ContributionsToOthers:AFSC 150 USD
+  Liabilities:OperatingFund:FifthThirdBank:OutstandingChecking -150 USD
+
+2026-10-06 * \"AFSC cleared, 5/3 Online Pymt to American F- ACCT\" #cleared
+  Assets:OperatingFund:FifthThirdBank:Checking -150 USD
+  Liabilities:OperatingFund:FifthThirdBank:OutstandingChecking 150 USD
+";
+        fs::write(&file, original).unwrap();
+
+        let mut ws = CombineWorkspace::from_beancount(file.clone(), None).unwrap();
+        assert_eq!(ws.pending_txs.len(), 1);
+        assert_eq!(ws.clearings.len(), 1);
+
+        let cid = ws.candidates_for(0)[0].clearing_id;
+        ws.stage(0, cid).unwrap();
+        let summary = ws.apply_staged().unwrap();
+        assert_eq!(summary.combined_count, 1);
+
+        let updated = fs::read_to_string(&file).unwrap();
+        let expected = "\
+2026-01-01 open Assets:OperatingFund:FifthThirdBank:Checking USD
+2026-01-01 open Liabilities:OperatingFund:FifthThirdBank:OutstandingChecking USD
+2026-01-01 open Expenses:ContributionsToOthers:AFSC USD
+
+2026-10-06 * \"AFSC annual contribution FY26, bill pay confirmation number 7B31XO33\" #cleared
+  expense-date: 2026-09-30
+  bank-description: \"AFSC cleared, 5/3 Online Pymt to American F- ACCT\"
+  Expenses:ContributionsToOthers:AFSC 150 USD
+  Assets:OperatingFund:FifthThirdBank:Checking -150 USD
+";
+        assert_eq!(updated, expected);
+
+        ws.reload().unwrap();
+        assert!(ws.pending_txs.is_empty());
+        assert!(ws.clearings.is_empty());
     }
 
     #[test]
@@ -863,16 +1161,17 @@ mod tests {
 2026-01-01 open Assets:OperatingFund:FifthThirdBank:Checking USD
 2026-01-01 open Income:Donor:LiangJulie USD
 
-2026-10-23 * \"check # ***2325\" #acknowledged #cleared
+2026-10-30 * \"check # ***2325\" #acknowledged #cleared
   deposit-date: 2026-10-30
-  posted-date: 2026-10-30
+  donation-date: 2026-10-23
+  bank-description: \"mobile deposit\"
   Income:Donor:LiangJulie -20 USD
   Assets:OperatingFund:FifthThirdBank:Checking 20 USD
 ";
         assert_eq!(updated, expected);
 
         ws.reload().unwrap();
-        assert!(ws.pending_donors.is_empty());
+        assert!(ws.pending_txs.is_empty());
         assert!(ws.clearings.is_empty());
     }
 
@@ -897,7 +1196,7 @@ mod tests {
         fs::write(&file, original).unwrap();
 
         let mut ws = CombineWorkspace::from_beancount(file.clone(), None).unwrap();
-        assert_eq!(ws.pending_donors.len(), 1);
+        assert_eq!(ws.pending_txs.len(), 1);
         assert_eq!(ws.clearings.len(), 1);
         assert_eq!(ws.auto_stage_exact_matches(), 1);
         ws.apply_staged().unwrap();
@@ -908,9 +1207,10 @@ mod tests {
             "2026-01-01 open Assets:OperatingFund:FifthThirdBank:Checking USD\r\n",
             "2026-01-01 open Income:Donor:LiangJulie USD\r\n",
             "\r\n",
-            "2026-10-23 * \"check # ***2325\" #acknowledged #cleared\r\n",
+            "2026-10-30 * \"check # ***2325\" #acknowledged #cleared\r\n",
             "  deposit-date: 2026-10-30\r\n",
-            "  posted-date: 2026-10-30\r\n",
+            "  donation-date: 2026-10-23\r\n",
+            "  bank-description: \"mobile deposit\"\r\n",
             "  Income:Donor:LiangJulie -20 USD\r\n",
             "  Assets:OperatingFund:FifthThirdBank:Checking\r\n",
         );
@@ -931,7 +1231,7 @@ mod tests {
 
         let root = dir.path().join("split.beancount");
         let mut ws = CombineWorkspace::from_beancount(root, None).unwrap();
-        assert_eq!(ws.pending_donors.len(), 2);
+        assert_eq!(ws.pending_txs.len(), 2);
         assert_eq!(ws.clearings.len(), 2);
 
         let staged = ws.auto_stage_exact_matches();
@@ -942,15 +1242,35 @@ mod tests {
         assert_eq!(summary.modified_files.len(), 2);
 
         let donations = fs::read_to_string(dir.path().join("split-donations.beancount")).unwrap();
-        assert!(donations.contains("posted-date: 2026-10-30"));
-        assert!(donations.contains("posted-date: 2026-10-31"));
+        assert!(donations.contains("2026-10-30 * \"check # ***2325\""));
+        assert!(donations.contains("2026-10-31 * \"check # ***2326\""));
+        assert!(donations.contains("donation-date: 2026-10-23"));
+        assert!(donations.contains("donation-date: 2026-10-24"));
+        assert!(donations.contains("bank-description: \"mobile deposit\""));
         assert!(!donations.contains("PendingChecking"));
 
         let deposits = fs::read_to_string(dir.path().join("split-deposits.beancount")).unwrap();
         assert!(deposits.trim().is_empty());
 
         ws.reload().unwrap();
-        assert!(ws.pending_donors.is_empty());
+        assert!(ws.pending_txs.is_empty());
         assert!(ws.clearings.is_empty());
+    }
+
+    #[test]
+    fn test_account_filter_scopes_to_single_transient_account() {
+        let ws = CombineWorkspace::from_beancount(
+            get_test_data_path("standalone.beancount"),
+            Some("Liabilities:OperatingFund:FifthThirdBank:OutstandingChecking".to_string()),
+        )
+        .unwrap();
+
+        assert_eq!(ws.pending_txs.len(), 2);
+        assert_eq!(ws.clearings.len(), 2);
+        assert!(
+            ws.pending_txs
+                .iter()
+                .all(|t| t.kind == CombineKind::OutstandingPayment)
+        );
     }
 }

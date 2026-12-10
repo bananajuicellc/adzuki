@@ -1,6 +1,6 @@
-use crate::{ClearingTx, PendingDonorTx};
+use crate::{ClearingTx, CombineKind, PendingTx};
 use anyhow::{Result, bail};
-use rustledger_core::Span;
+use rustledger_core::{MetaValue, Span};
 use std::collections::HashMap;
 use std::path::PathBuf;
 
@@ -35,31 +35,42 @@ pub fn trimmed_span(source: &str, span: Span) -> Span {
     Span::new(span.start, end)
 }
 
-/// Render the combined transaction text for a donor transaction merged with a
-/// clearing transaction.
+/// Render the combined transaction text for a pending/outstanding transaction
+/// merged with its clearing transaction.
 ///
-/// Preserves the donor transaction's indentation, line endings, tags, links,
+/// Preserves the primary transaction's indentation, line endings, tags, links,
 /// comments, existing metadata, and column alignment:
-/// - Inserts `posted-date: <clearing.date>` immediately after `deposit-date:`
-///   (or after existing transaction metadata / header if `deposit-date:` is absent,
-///   or updates `posted-date:` in place if already present).
-/// - Replaces the pending account on the donor's pending posting line with the
-///   clearing transaction's cleared account.
-pub fn render_combined_transaction(donor: &PendingDonorTx, clearing: &ClearingTx) -> String {
-    let eol = if donor.raw_text.contains("\r\n") {
+/// - Updates the transaction date on the header line to the clearing/posted date
+///   so monthly asset balance assertions match bank statements.
+/// - Inserts (or updates) `donation-date: <primary.date>` (for pending income)
+///   or `expense-date: <primary.date>` (for outstanding payments) right after
+///   `deposit-date:` (or after existing transaction metadata / header if absent).
+/// - Inserts (or updates) `bank-description: "<description>"` immediately after
+///   that date metadata whenever the clearing transaction has a non-empty description.
+/// - Replaces the transient account (`Pending*` or `Outstanding*`) on the
+///   primary posting line with the clearing transaction's cleared account.
+pub fn render_combined_transaction(primary: &PendingTx, clearing: &ClearingTx) -> String {
+    let eol = if primary.raw_text.contains("\r\n") {
         "\r\n"
     } else {
         "\n"
     };
 
-    let mut lines: Vec<String> = donor
+    let mut lines: Vec<String> = primary
         .raw_text
         .split('\n')
         .map(|l| l.strip_suffix('\r').unwrap_or(l).to_string())
         .collect();
 
     if lines.is_empty() {
-        return donor.raw_text.clone();
+        return primary.raw_text.clone();
+    }
+
+    // 0. Replace the header transaction date with the clearing (posted) date.
+    let old_date = primary.date.to_string();
+    let new_date = clearing.date.to_string();
+    if let Some(rest) = lines[0].strip_prefix(&old_date) {
+        lines[0] = format!("{new_date}{rest}");
     }
 
     // Determine indentation from the first non-empty body line (fallback to 2 spaces).
@@ -81,29 +92,29 @@ pub fn render_combined_transaction(donor: &PendingDonorTx, clearing: &ClearingTx
         })
         .unwrap_or_else(|| "  ".to_string());
 
-    // Locate the 0-based line index of the pending posting and first posting within raw_text.
-    let pending_line_idx =
-        byte_offset_to_line_index(&donor.raw_text, donor.pending_posting_rel_offset);
+    // Locate the 0-based line index of the transient posting and first posting within raw_text.
+    let transient_line_idx =
+        byte_offset_to_line_index(&primary.raw_text, primary.transient_posting_rel_offset);
     let first_posting_line_idx =
-        byte_offset_to_line_index(&donor.raw_text, donor.first_posting_rel_offset)
+        byte_offset_to_line_index(&primary.raw_text, primary.first_posting_rel_offset)
             .unwrap_or(lines.len());
 
-    // 1. Replace the pending account with the cleared account on the pending posting line.
-    if let Some(idx) = pending_line_idx
+    // 1. Replace the transient account with the cleared account on the transient posting line.
+    if let Some(idx) = transient_line_idx
         && let Some(line) = lines.get_mut(idx)
     {
         *line = replace_account_preserving_alignment(
             line,
-            &donor.pending_account,
+            &primary.transient_account,
             &clearing.cleared_account,
         );
     } else {
-        // Fallback: replace on the first posting line containing the pending account.
+        // Fallback: replace on the first posting line containing the transient account.
         for line in lines.iter_mut().skip(1) {
-            if contains_account_token(line, &donor.pending_account) {
+            if contains_account_token(line, &primary.transient_account) {
                 *line = replace_account_preserving_alignment(
                     line,
-                    &donor.pending_account,
+                    &primary.transient_account,
                     &clearing.cleared_account,
                 );
                 break;
@@ -111,18 +122,23 @@ pub fn render_combined_transaction(donor: &PendingDonorTx, clearing: &ClearingTx
         }
     }
 
-    // 2. Insert or update `posted-date: YYYY-MM-DD` in the transaction-level metadata block.
-    let posted_line = format!("{indent}posted-date: {}", clearing.date);
-    let meta_end = first_posting_line_idx.min(lines.len());
+    // 2. Insert or update `donation-date:` / `expense-date:` with the original transaction date.
+    let original_date_key = match primary.kind {
+        CombineKind::PendingIncome => "donation-date",
+        CombineKind::OutstandingPayment => "expense-date",
+    };
+    let original_date_prefix = format!("{original_date_key}:");
+    let original_date_line = format!("{indent}{original_date_key}: {}", primary.date);
+    let mut meta_end = first_posting_line_idx.min(lines.len());
 
-    let mut existing_posted_idx = None;
+    let mut existing_date_idx = None;
     let mut deposit_date_idx = None;
     let mut last_meta_idx = None;
 
     for (idx, line) in lines.iter().enumerate().take(meta_end).skip(1) {
         let trimmed = line.trim_start();
-        if trimmed.starts_with("posted-date:") {
-            existing_posted_idx = Some(idx);
+        if trimmed.starts_with(&original_date_prefix) {
+            existing_date_idx = Some(idx);
         }
         if trimmed.starts_with("deposit-date:") {
             deposit_date_idx = Some(idx);
@@ -132,14 +148,45 @@ pub fn render_combined_transaction(donor: &PendingDonorTx, clearing: &ClearingTx
         }
     }
 
-    if let Some(idx) = existing_posted_idx {
-        lines[idx] = posted_line;
+    let inserted_date_idx = if let Some(idx) = existing_date_idx {
+        lines[idx] = original_date_line;
+        idx
     } else if let Some(idx) = deposit_date_idx {
-        lines.insert(idx + 1, posted_line);
+        lines.insert(idx + 1, original_date_line);
+        meta_end += 1;
+        idx + 1
     } else if let Some(idx) = last_meta_idx {
-        lines.insert(idx + 1, posted_line);
+        lines.insert(idx + 1, original_date_line);
+        meta_end += 1;
+        idx + 1
     } else {
-        lines.insert(1, posted_line);
+        lines.insert(1, original_date_line);
+        meta_end += 1;
+        1
+    };
+
+    // 3. Insert or update `bank-description: "..."` when clearing has a description.
+    if let Some(description) = clearing.bank_description() {
+        let formatted_value = MetaValue::String(description).to_string();
+        let desc_line = format!("{indent}bank-description: {formatted_value}");
+        let existing_desc_idx = lines
+            .iter()
+            .enumerate()
+            .take(meta_end.min(lines.len()))
+            .skip(1)
+            .find_map(|(idx, line)| {
+                if line.trim_start().starts_with("bank-description:") {
+                    Some(idx)
+                } else {
+                    None
+                }
+            });
+
+        if let Some(idx) = existing_desc_idx {
+            lines[idx] = desc_line;
+        } else {
+            lines.insert(inserted_date_idx + 1, desc_line);
+        }
     }
 
     lines.join(eol)
@@ -294,32 +341,32 @@ fn consume_one_blank_line_backward(source: &str, pos: usize) -> Option<usize> {
     }
 }
 
-/// Build validated file modifications for a set of `(donor, clearing)` pairs.
+/// Build validated file modifications for a set of `(primary, clearing)` pairs.
 ///
 /// Validates that:
 /// - No two edits overlap within any file.
 /// - Every modified file still parses with zero Beancount syntax errors.
 pub fn build_file_modifications(
-    pairs: &[(&PendingDonorTx, &ClearingTx)],
+    pairs: &[(&PendingTx, &ClearingTx)],
     file_sources: &HashMap<usize, (PathBuf, String)>,
 ) -> Result<Vec<FileModification>> {
     let mut edits_by_file: HashMap<usize, Vec<TextEdit>> = HashMap::new();
 
-    for &(donor, clearing) in pairs {
-        let (_, donor_source) = file_sources
-            .get(&donor.location.file_id)
-            .ok_or_else(|| anyhow::anyhow!("Missing source for file id {}", donor.location.file_id))?;
-        let donor_span = trimmed_span(donor_source, donor.location.span);
-        let replacement = render_combined_transaction(donor, clearing);
+    for &(primary, clearing) in pairs {
+        let (_, primary_source) = file_sources.get(&primary.location.file_id).ok_or_else(|| {
+            anyhow::anyhow!("Missing source for file id {}", primary.location.file_id)
+        })?;
+        let primary_span = trimmed_span(primary_source, primary.location.span);
+        let replacement = render_combined_transaction(primary, clearing);
         edits_by_file
-            .entry(donor.location.file_id)
+            .entry(primary.location.file_id)
             .or_default()
             .push(TextEdit {
-                start: donor_span.start,
-                end: donor_span.end,
+                start: primary_span.start,
+                end: primary_span.end,
                 replacement,
-                core_start: donor_span.start,
-                core_end: donor_span.end,
+                core_start: primary_span.start,
+                core_end: primary_span.end,
             });
 
         let (_, clearing_source) = file_sources
