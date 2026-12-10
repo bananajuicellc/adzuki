@@ -45,6 +45,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "adzuki-combine"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "color-eyre",
+ "crossterm",
+ "ratatui",
+ "rust_decimal",
+ "rustledger-core",
+ "rustledger-loader",
+ "rustledger-parser",
+ "tempfile",
+]
+
+[[package]]
 name = "aho-corasick"
 version = "1.1.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"

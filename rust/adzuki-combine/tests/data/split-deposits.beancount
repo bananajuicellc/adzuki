@@ -1,0 +1,7 @@
+2026-10-30 * "mobile deposit"
+  Assets:OperatingFund:FifthThirdBank:PendingChecking -20 USD
+  Assets:OperatingFund:FifthThirdBank:Checking 20 USD
+
+2026-10-31 * "mobile deposit"
+  Assets:OperatingFund:FifthThirdBank:PendingChecking -35 USD
+  Assets:OperatingFund:FifthThirdBank:Checking 35 USD

@@ -1,0 +1,9 @@
+2026-10-23 * "check # ***2325" #acknowledged #cleared
+  deposit-date: 2026-10-30
+  Income:Donor:LiangJulie -20 USD
+  Assets:OperatingFund:FifthThirdBank:PendingChecking 20 USD
+
+2026-10-24 * "check # ***2326"
+  deposit-date: 2026-10-31
+  Income:Donor:SmithJane -35 USD
+  Assets:OperatingFund:FifthThirdBank:PendingChecking 35 USD

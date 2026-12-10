@@ -1,0 +1,52 @@
+; Standalone test ledger for adzuki-combine.
+
+2026-01-01 open Assets:OperatingFund:FifthThirdBank:PendingChecking USD
+2026-01-01 open Assets:OperatingFund:FifthThirdBank:Checking USD
+2026-01-01 open Expenses:Fees:Checking USD
+2026-01-01 open Income:Donor:LiangJulie USD
+2026-01-01 open Income:Donor:SmithJane USD
+2026-01-01 open Income:Donor:DoeJohn USD
+2026-01-01 open Income:Donor:KowalskiJan USD
+
+; 1. Exact deposit-date match (user's example).
+2026-10-23 * "check # ***2325" #acknowledged #cleared
+  deposit-date: 2026-10-30
+  Income:Donor:LiangJulie -20 USD
+  Assets:OperatingFund:FifthThirdBank:PendingChecking 20 USD
+
+2026-10-30 * "mobile deposit"
+  Assets:OperatingFund:FifthThirdBank:PendingChecking -20 USD
+  Assets:OperatingFund:FifthThirdBank:Checking 20 USD
+
+; 2. Column-aligned transaction with a fee and posted-date later than deposit-date.
+2026-10-25 * "Venmo donation"
+    deposit-date: 2026-10-28
+    Income:Donor:SmithJane                                      -100.00 USD
+    Expenses:Fees:Checking                                         1.24 USD
+    Assets:OperatingFund:FifthThirdBank:PendingChecking           98.76 USD
+
+2026-10-30 * "Fifth Third" "Venmo transfer"
+    Assets:OperatingFund:FifthThirdBank:PendingChecking          -98.76 USD
+    Assets:OperatingFund:FifthThirdBank:Checking                  98.76 USD
+
+; 3. Ambiguous pair: two $50 checks without deposit-date and two $50 deposits.
+2026-11-01 * "check # 3001"
+  Income:Donor:DoeJohn -50 USD
+  Assets:OperatingFund:FifthThirdBank:PendingChecking 50 USD
+
+2026-11-02 * "check # 3002"
+  Income:Donor:KowalskiJan -50 USD
+  Assets:OperatingFund:FifthThirdBank:PendingChecking 50 USD
+
+2026-11-05 * "mobile deposit"
+  Assets:OperatingFund:FifthThirdBank:PendingChecking -50 USD
+  Assets:OperatingFund:FifthThirdBank:Checking 50 USD
+
+2026-11-06 * "mobile deposit"
+  Assets:OperatingFund:FifthThirdBank:PendingChecking -50 USD
+  Assets:OperatingFund:FifthThirdBank:Checking 50 USD
+
+; 4. Unmatched pending check (not deposited yet).
+2026-11-10 * "check # 4001"
+  Income:Donor:LiangJulie -75 USD
+  Assets:OperatingFund:FifthThirdBank:PendingChecking 75 USD

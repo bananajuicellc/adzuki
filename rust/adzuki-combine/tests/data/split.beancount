@@ -1,0 +1,5 @@
+; Split ledger testing cross-file combines via include.
+
+include "split-accounts.beancount"
+include "split-donations.beancount"
+include "split-deposits.beancount"
