@@ -230,7 +230,7 @@ impl CombineWorkspace {
                     "Parse error(s) in {} ({} error(s), first: {:?})",
                     path.display(),
                     errors.len(),
-                    errors[0]
+                    errors.first()
                 );
             }
         }

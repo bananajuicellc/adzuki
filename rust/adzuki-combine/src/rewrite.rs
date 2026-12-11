@@ -197,7 +197,7 @@ fn byte_offset_to_line_index(text: &str, rel_offset: Option<usize>) -> Option<us
     if offset > text.len() {
         return None;
     }
-    Some(text[..offset].bytes().filter(|&b| b == b'\n').count())
+    Some(text.as_bytes()[..offset].iter().filter(|&&b| b == b'\n').count())
 }
 
 fn is_metadata_line(trimmed: &str) -> bool {
@@ -394,12 +394,12 @@ pub fn build_file_modifications(
 
         // Verify the rewritten file parses cleanly before allowing disk writes.
         let parse_result = rustledger_parser::parse_without_occurrences(&updated);
-        if !parse_result.errors.is_empty() {
+        if let Some(first_error) = parse_result.errors.first() {
             bail!(
                 "Rewritten file {} produced {} parse error(s): {:?}",
                 path.display(),
                 parse_result.errors.len(),
-                parse_result.errors[0]
+                first_error
             );
         }
 
