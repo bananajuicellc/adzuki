@@ -29,9 +29,19 @@ fn extract_name(open: &Open) -> String {
     }
 }
 
+fn format_email_address(name: &str, email: &str) -> String {
+    let needs_quotes = name.chars().any(|c| "()<>[]:;@\\,.\"".contains(c));
+    if needs_quotes {
+        let escaped = name.replace('\\', "\\\\").replace('"', "\\\"");
+        format!("\"{}\" <{}>", escaped, email)
+    } else {
+        format!("{} <{}>", name, email)
+    }
+}
+
 fn extract_email(name: &str, open: &Open) -> Option<String> {
     match open.meta.get("email") {
-        Some(MetaValue::String(email)) => Some(format!("{} <{}>", name, email)),
+        Some(MetaValue::String(email)) => Some(format_email_address(name, email)),
         _ => None,
     }
 }
@@ -235,6 +245,34 @@ mod tests {
         assert_eq!(
             jan.email.as_deref(),
             Some("Jan Kowalski <jan.kowalski@example.com>")
+        );
+    }
+
+    #[test]
+    fn test_format_email_address_quotes_rfc5322_specials() {
+        assert_eq!(
+            format_email_address("Jane Smith", "jane@example.com"),
+            "Jane Smith <jane@example.com>"
+        );
+        assert_eq!(
+            format_email_address("Smith, Jane", "jane@example.com"),
+            "\"Smith, Jane\" <jane@example.com>"
+        );
+        assert_eq!(
+            format_email_address("Dr. Jane Smith", "jane@example.com"),
+            "\"Dr. Jane Smith\" <jane@example.com>"
+        );
+        assert_eq!(
+            format_email_address("Jane \"J\" Smith", "jane@example.com"),
+            "\"Jane \\\"J\\\" Smith\" <jane@example.com>"
+        );
+        assert_eq!(
+            format_email_address("Jane \\ Smith", "jane@example.com"),
+            "\"Jane \\\\ Smith\" <jane@example.com>"
+        );
+        assert_eq!(
+            format_email_address("Income:Donor:SmithJane", "jane@example.com"),
+            "\"Income:Donor:SmithJane\" <jane@example.com>"
         );
     }
 }
