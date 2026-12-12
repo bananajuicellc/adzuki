@@ -1,6 +1,6 @@
 use rustledger_core::Amount;
 
-fn render_amount(amount: &Amount) -> String {
+pub fn render_amount(amount: &Amount) -> String {
     if amount.currency == "USD" {
         format!("${}", -amount.number)
     } else {
