@@ -1,16 +1,16 @@
 pub mod rewrite;
 
+use adzuki_edit::{
+    LoadedLedger, extract_date_meta, resolve_posting_amount, write_modifications,
+};
 use anyhow::{Result, bail};
 use rust_decimal::Decimal;
-use rustledger_core::{
-    Amount, Directive, MetaValue, NaiveDate, Posting, Span, Spanned, Transaction,
-};
-use rustledger_loader::{LoadError, Loader};
+use rustledger_core::{Directive, NaiveDate, Transaction};
 use std::collections::{HashMap, HashSet};
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
-pub use rewrite::{FileModification, build_file_modifications, render_combined_transaction};
+pub use adzuki_edit::{FileModification, SourceLocation, short_path};
+pub use rewrite::{build_file_modifications, render_combined_transaction};
 
 /// Whether a pending/clearing pair represents incoming pending deposits or
 /// outgoing outstanding checks/payments.
@@ -22,16 +22,6 @@ pub enum CombineKind {
     /// Outgoing payments/checks: `Liabilities:*:Outstanding*` (-amount) cleared by
     /// cleared `Assets:*` (-amount) -> `Liabilities:*:Outstanding*` (+amount).
     OutstandingPayment,
-}
-
-/// Exact source file location of a Beancount directive.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SourceLocation {
-    pub file_id: usize,
-    pub path: PathBuf,
-    pub span: Span,
-    /// 1-based starting line number in the source file.
-    pub line: usize,
 }
 
 /// A primary transaction using a transient pending/outstanding account
@@ -221,46 +211,20 @@ impl CombineWorkspace {
     /// Load a Beancount ledger (including `include`d files) and extract all
     /// pending/outstanding transactions and 1-to-1 clearing transactions.
     pub fn from_beancount(path: PathBuf, account_filter: Option<String>) -> Result<Self> {
-        let result = Loader::new().load(&path)?;
-
-        // Fail loudly if any file had parse errors so we never rewrite broken syntax.
-        for err in &result.errors {
-            if let LoadError::ParseErrors { path, errors } = err {
-                bail!(
-                    "Parse error(s) in {} ({} error(s), first: {:?})",
-                    path.display(),
-                    errors.len(),
-                    errors.first()
-                );
-            }
-        }
-
-        let mut file_sources = HashMap::new();
-        for sf in result.source_map.files() {
-            file_sources.insert(sf.id, (sf.path.clone(), sf.source.to_string()));
-        }
+        let ledger = LoadedLedger::load(&path)?;
 
         let mut pending_txs = Vec::new();
         let mut clearings = Vec::new();
 
-        for spanned in &result.directives {
+        for spanned in &ledger.load_result.directives {
             let Directive::Transaction(tx) = &spanned.value else {
                 continue;
             };
-            let file_id = spanned.file_id as usize;
-            let Some(sf) = result.source_map.get(file_id) else {
+            let Some((location, raw_text)) =
+                ledger.directive_location_and_raw(spanned.file_id as usize, spanned.span)
+            else {
                 continue;
             };
-
-            let trimmed = rewrite::trimmed_span(&sf.source, spanned.span);
-            let (line, _) = sf.line_col(trimmed.start);
-            let location = SourceLocation {
-                file_id,
-                path: sf.path.clone(),
-                span: trimmed,
-                line,
-            };
-            let raw_text = sf.span_text(&trimmed).to_string();
 
             if let Some(clearing) =
                 extract_clearing(tx, &location, &raw_text, account_filter.as_deref())
@@ -301,7 +265,7 @@ impl CombineWorkspace {
             account_filter,
             pending_txs,
             clearings,
-            file_sources,
+            file_sources: ledger.file_sources,
             staged: Vec::new(),
         })
     }
@@ -493,12 +457,7 @@ impl CombineWorkspace {
         }
 
         let modifications = self.plan_modifications()?;
-        let mut modified_files = Vec::with_capacity(modifications.len());
-
-        for modification in &modifications {
-            fs::write(&modification.path, &modification.updated)?;
-            modified_files.push(modification.path.clone());
-        }
+        let modified_files = write_modifications(&modifications)?;
 
         Ok(ApplySummary {
             combined_count: self.staged.len(),
@@ -514,18 +473,6 @@ pub fn format_amount(amount: Decimal, currency: &str) -> String {
     } else {
         format!("{amount} {currency}")
     }
-}
-
-/// Return a display-friendly relative path when possible.
-pub fn short_path(path: &Path, root_path: &Path) -> String {
-    if let Some(root_dir) = root_path.parent()
-        && let Ok(rel) = path.strip_prefix(root_dir)
-    {
-        return rel.display().to_string();
-    }
-    path.file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| path.display().to_string())
 }
 
 fn classify_transient_account(account: &str, filter: Option<&str>) -> Option<CombineKind> {
@@ -618,46 +565,6 @@ fn classify_match(primary: &PendingTx, clearing: &ClearingTx) -> MatchReason {
     }
 }
 
-fn extract_deposit_date(tx: &Transaction) -> Option<NaiveDate> {
-    match tx.meta.get("deposit-date") {
-        Some(MetaValue::Date(d)) => Some(*d),
-        Some(MetaValue::String(s)) => s.parse::<NaiveDate>().ok(),
-        _ => None,
-    }
-}
-
-/// Resolve the complete `Amount` for posting at `idx`, supporting a single
-/// elided posting whose amount is interpolated as the negation of all other
-/// postings in the same currency.
-fn resolve_posting_amount(postings: &[Spanned<Posting>], idx: usize) -> Option<Amount> {
-    if let Some(amount) = postings[idx].value.amount() {
-        return Some(amount.clone());
-    }
-
-    // Only interpolate if units is None and every other posting has a complete
-    // amount in the same currency.
-    if postings[idx].value.units.is_some() {
-        return None;
-    }
-
-    let mut currency: Option<String> = None;
-    let mut sum = Decimal::ZERO;
-    for (i, p) in postings.iter().enumerate() {
-        if i == idx {
-            continue;
-        }
-        let amt = p.value.amount()?;
-        match &currency {
-            Some(c) if c != amt.currency.as_str() => return None,
-            None => currency = Some(amt.currency.to_string()),
-            _ => {}
-        }
-        sum += amt.number;
-    }
-
-    currency.map(|c| Amount::new(-sum, c))
-}
-
 fn extract_pending(
     tx: &Transaction,
     location: &SourceLocation,
@@ -732,7 +639,7 @@ fn extract_pending(
         id: 0,
         kind,
         date: tx.date,
-        deposit_date: extract_deposit_date(tx),
+        deposit_date: extract_date_meta(tx, "deposit-date"),
         payee: tx.payee.as_ref().map(|p| p.to_string()),
         narration: tx.narration.to_string(),
         counterpart_account,
@@ -813,6 +720,7 @@ fn extract_clearing(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     use tempfile::tempdir;
 
     fn get_test_data_path(filename: &str) -> PathBuf {

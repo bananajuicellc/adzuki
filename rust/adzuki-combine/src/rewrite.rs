@@ -1,39 +1,9 @@
 use crate::{ClearingTx, CombineKind, PendingTx};
-use anyhow::{Result, bail};
-use rustledger_core::{MetaValue, Span};
+use adzuki_edit::{EditBatch, FileModification};
+use anyhow::Result;
+use rustledger_core::MetaValue;
 use std::collections::HashMap;
 use std::path::PathBuf;
-
-/// A byte-range replacement within a single source file.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TextEdit {
-    pub start: usize,
-    pub end: usize,
-    pub replacement: String,
-    /// If true, this edit's blank-line cleanup bounds may be relaxed back to
-    /// `core_start..core_end` if adjacent edits would otherwise touch.
-    core_start: usize,
-    core_end: usize,
-}
-
-/// A planned file modification ready for validation and writing.
-#[derive(Debug, Clone)]
-pub struct FileModification {
-    pub path: PathBuf,
-    pub original: String,
-    pub updated: String,
-}
-
-/// Trim trailing `\r` and `\n` characters from a span so edits stay strictly
-/// within the directive's own text lines.
-pub fn trimmed_span(source: &str, span: Span) -> Span {
-    let mut end = span.end.min(source.len());
-    let bytes = source.as_bytes();
-    while end > span.start && matches!(bytes[end - 1], b'\n' | b'\r') {
-        end -= 1;
-    }
-    Span::new(span.start, end)
-}
 
 /// Render the combined transaction text for a pending/outstanding transaction
 /// merged with its clearing transaction.
@@ -192,6 +162,22 @@ pub fn render_combined_transaction(primary: &PendingTx, clearing: &ClearingTx) -
     lines.join(eol)
 }
 
+/// Build validated file modifications for a set of `(primary, clearing)` pairs.
+pub fn build_file_modifications(
+    pairs: &[(&PendingTx, &ClearingTx)],
+    file_sources: &HashMap<usize, (PathBuf, String)>,
+) -> Result<Vec<FileModification>> {
+    let mut batch = EditBatch::new();
+
+    for &(primary, clearing) in pairs {
+        let replacement = render_combined_transaction(primary, clearing);
+        batch.replace_directive(&primary.location, replacement, file_sources)?;
+        batch.delete_directive(&clearing.location, file_sources)?;
+    }
+
+    batch.build_modifications(file_sources)
+}
+
 fn byte_offset_to_line_index(text: &str, rel_offset: Option<usize>) -> Option<usize> {
     let offset = rel_offset?;
     if offset > text.len() {
@@ -258,194 +244,4 @@ fn replace_account_preserving_alignment(line: &str, old_account: &str, new_accou
     };
 
     format!("{prefix}{new_account}{new_spaces}{after_spaces}")
-}
-
-/// Compute the byte range to delete a directive from `source`, including its
-/// full lines and at most one adjacent blank line to prevent double blank lines.
-fn compute_delete_edit(source: &str, span: Span) -> TextEdit {
-    let bytes = source.as_bytes();
-    let trimmed = trimmed_span(source, span);
-
-    // Expand start backwards to the beginning of the first line.
-    let mut core_start = trimmed.start;
-    while core_start > 0 && bytes[core_start - 1] != b'\n' {
-        core_start -= 1;
-    }
-
-    // Expand end forwards past the newline ending the last line.
-    let mut core_end = trimmed.end;
-    while core_end < bytes.len() && bytes[core_end] != b'\n' {
-        core_end += 1;
-    }
-    if core_end < bytes.len() && bytes[core_end] == b'\n' {
-        core_end += 1;
-    }
-
-    let mut start = core_start;
-    let mut end = core_end;
-
-    // If a blank line immediately follows, consume that single blank line so
-    // surrounding transactions stay separated by one blank line.
-    if let Some(after_blank) = consume_one_blank_line_forward(source, end) {
-        end = after_blank;
-    } else if end == source.len() {
-        // At EOF with no trailing blank line: if preceded by a blank line,
-        // consume that single preceding blank line so the file doesn't end
-        // with a dangling extra blank line.
-        if let Some(before_blank) = consume_one_blank_line_backward(source, start) {
-            start = before_blank;
-        }
-    }
-
-    TextEdit {
-        start,
-        end,
-        replacement: String::new(),
-        core_start,
-        core_end,
-    }
-}
-
-fn consume_one_blank_line_forward(source: &str, pos: usize) -> Option<usize> {
-    if pos >= source.len() {
-        return None;
-    }
-    let rest = &source[pos..];
-    let line_end_rel = rest.find('\n').map_or(rest.len(), |i| i + 1);
-    let line = &rest[..line_end_rel];
-    if line.trim().is_empty() {
-        Some(pos + line_end_rel)
-    } else {
-        None
-    }
-}
-
-fn consume_one_blank_line_backward(source: &str, pos: usize) -> Option<usize> {
-    if pos == 0 {
-        return None;
-    }
-    let bytes = source.as_bytes();
-    // `pos` is at the start of a line, so `pos - 1` must be `\n`.
-    if bytes[pos - 1] != b'\n' {
-        return None;
-    }
-    let mut line_start = pos - 1;
-    while line_start > 0 && bytes[line_start - 1] != b'\n' {
-        line_start -= 1;
-    }
-    let prev_line = &source[line_start..pos];
-    if prev_line.trim().is_empty() {
-        Some(line_start)
-    } else {
-        None
-    }
-}
-
-/// Build validated file modifications for a set of `(primary, clearing)` pairs.
-///
-/// Validates that:
-/// - No two edits overlap within any file.
-/// - Every modified file still parses with zero Beancount syntax errors.
-pub fn build_file_modifications(
-    pairs: &[(&PendingTx, &ClearingTx)],
-    file_sources: &HashMap<usize, (PathBuf, String)>,
-) -> Result<Vec<FileModification>> {
-    let mut edits_by_file: HashMap<usize, Vec<TextEdit>> = HashMap::new();
-
-    for &(primary, clearing) in pairs {
-        let (_, primary_source) = file_sources.get(&primary.location.file_id).ok_or_else(|| {
-            anyhow::anyhow!("Missing source for file id {}", primary.location.file_id)
-        })?;
-        let primary_span = trimmed_span(primary_source, primary.location.span);
-        let replacement = render_combined_transaction(primary, clearing);
-        edits_by_file
-            .entry(primary.location.file_id)
-            .or_default()
-            .push(TextEdit {
-                start: primary_span.start,
-                end: primary_span.end,
-                replacement,
-                core_start: primary_span.start,
-                core_end: primary_span.end,
-            });
-
-        let (_, clearing_source) = file_sources
-            .get(&clearing.location.file_id)
-            .ok_or_else(|| {
-                anyhow::anyhow!("Missing source for file id {}", clearing.location.file_id)
-            })?;
-        let delete_edit = compute_delete_edit(clearing_source, clearing.location.span);
-        edits_by_file
-            .entry(clearing.location.file_id)
-            .or_default()
-            .push(delete_edit);
-    }
-
-    let mut file_ids: Vec<usize> = edits_by_file.keys().copied().collect();
-    file_ids.sort_unstable();
-
-    let mut modifications = Vec::with_capacity(file_ids.len());
-    for file_id in file_ids {
-        let (path, original) = file_sources
-            .get(&file_id)
-            .ok_or_else(|| anyhow::anyhow!("Missing source for file id {file_id}"))?;
-        let mut edits = edits_by_file.remove(&file_id).unwrap_or_default();
-        let updated = apply_edits(original, &mut edits)?;
-
-        // Verify the rewritten file parses cleanly before allowing disk writes.
-        let parse_result = rustledger_parser::parse_without_occurrences(&updated);
-        if let Some(first_error) = parse_result.errors.first() {
-            bail!(
-                "Rewritten file {} produced {} parse error(s): {:?}",
-                path.display(),
-                parse_result.errors.len(),
-                first_error
-            );
-        }
-
-        modifications.push(FileModification {
-            path: path.clone(),
-            original: original.clone(),
-            updated,
-        });
-    }
-
-    Ok(modifications)
-}
-
-/// Apply a set of edits to `source`, relaxing optional blank-line cleanup if
-/// adjacent edits touch, and erroring if core ranges overlap.
-fn apply_edits(source: &str, edits: &mut [TextEdit]) -> Result<String> {
-    edits.sort_by_key(|e| (e.core_start, e.core_end));
-
-    // Resolve any boundary overlap caused solely by optional blank-line cleanup.
-    for i in 1..edits.len() {
-        if edits[i - 1].end > edits[i].start {
-            // Relax trailing blank-line consumption on the earlier edit first.
-            if edits[i - 1].end > edits[i - 1].core_end {
-                edits[i - 1].end = edits[i - 1].core_end;
-            }
-        }
-        if edits[i - 1].end > edits[i].start {
-            // Relax leading blank-line consumption on the later edit.
-            if edits[i].start < edits[i].core_start {
-                edits[i].start = edits[i].core_start;
-            }
-        }
-        if edits[i - 1].end > edits[i].start {
-            bail!(
-                "Overlapping edits detected: {}..{} and {}..{}",
-                edits[i - 1].start,
-                edits[i - 1].end,
-                edits[i].start,
-                edits[i].end
-            );
-        }
-    }
-
-    let mut out = source.to_string();
-    for edit in edits.iter().rev() {
-        out.replace_range(edit.start..edit.end, &edit.replacement);
-    }
-    Ok(out)
 }

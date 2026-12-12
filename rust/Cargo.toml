@@ -4,4 +4,5 @@ members = [
     "adzuki",
     "adzuki-acknowledge",
     "adzuki-combine",
+    "adzuki-edit",
 ]

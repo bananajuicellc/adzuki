@@ -1,11 +1,12 @@
-use adzuki_acknowledge::{Acknowledgements, email};
+use adzuki_acknowledge::{Acknowledgements, email, short_path};
 use clap::Parser;
-use crossterm::event::{self, Event, KeyCode, MouseButton, MouseEventKind};
+use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, MouseButton, MouseEventKind};
 use ratatui::{
     DefaultTerminal, Frame,
     layout::{Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
-    widgets::{Block, Borders, List, ListItem, ListState},
+    text::{Line, Span},
+    widgets::{Block, Borders, List, ListItem, ListState, Paragraph, Wrap},
 };
 use ratatui_interact::{
     components::{
@@ -14,9 +15,9 @@ use ratatui_interact::{
     },
     events::{has_ctrl, is_ctrl_a},
     state::FocusManager,
-    utils::{copy_to_clipboard, disable_mouse_capture, enable_mouse_capture},
+    utils::{ClipboardResult, copy_to_clipboard, disable_mouse_capture, enable_mouse_capture},
 };
-use std::{collections::HashMap, io, path::PathBuf};
+use std::{io, path::PathBuf};
 
 const EMAIL_SUBJECT: &str = "Contribution Acknowledgement from Northside Friends Meeting";
 
@@ -56,7 +57,19 @@ fn wrap_text(text: &str, max_width: usize) -> Vec<String> {
     wrapped
 }
 
-// 1. Identify interactive widgets
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StatusLevel {
+    Info,
+    Success,
+    Warning,
+    Error,
+}
+
+struct StatusMessage {
+    level: StatusLevel,
+    text: String,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum WidgetId {
     ToBox,
@@ -219,25 +232,28 @@ impl SelectableBox {
     }
 }
 
-// 2. Define App state
 struct App {
     should_quit: bool,
     focus_manager: FocusManager<WidgetId>,
     acknowledgements: Acknowledgements,
     accounts: Vec<String>,
     list_state: ListState,
+    accounts_area: Rect,
+    current_tx_ids: Vec<usize>,
+    tx_list_state: ListState,
+    tx_list_area: Rect,
     to_box: SelectableBox,
     subject_box: SelectableBox,
     body_box: SelectableBox,
     last_wrap_width: usize,
     dragging_widget: Option<WidgetId>,
+    status: StatusMessage,
 }
 
 impl App {
+    #[cfg(test)]
     fn new() -> Self {
-        Self::with_acknowledgements(Acknowledgements {
-            acknowledgements: HashMap::new(),
-        })
+        Self::with_acknowledgements(Acknowledgements::empty())
     }
 
     fn with_acknowledgements(acknowledgements: Acknowledgements) -> Self {
@@ -270,20 +286,49 @@ impl App {
             list_state.select(Some(0));
         }
 
+        let initial_status = if accounts.is_empty() {
+            StatusMessage {
+                level: StatusLevel::Info,
+                text: "No unacknowledged donations found.".to_string(),
+            }
+        } else {
+            StatusMessage {
+                level: StatusLevel::Info,
+                text: format!(
+                    "Loaded {} donor(s) with {} unacknowledged transaction(s).",
+                    accounts.len(),
+                    acknowledgements.total_transaction_count()
+                ),
+            }
+        };
+
         let mut app = Self {
             should_quit: false,
             focus_manager,
             acknowledgements,
             accounts,
             list_state,
+            accounts_area: Rect::default(),
+            current_tx_ids: Vec::new(),
+            tx_list_state: ListState::default(),
+            tx_list_area: Rect::default(),
             to_box,
             subject_box,
             body_box,
             last_wrap_width: 0,
             dragging_widget: None,
+            status: initial_status,
         };
+        app.refresh_current_transactions();
         app.update_current_email();
         app
+    }
+
+    fn set_status(&mut self, level: StatusLevel, text: impl Into<String>) {
+        self.status = StatusMessage {
+            level,
+            text: text.into(),
+        };
     }
 
     fn focused_widget_id(&self) -> WidgetId {
@@ -347,10 +392,38 @@ impl App {
         self.body_box.selection = None;
     }
 
-    fn selected_acknowledgement(&self) -> Option<&adzuki_acknowledge::Acknowledgement> {
+    fn selected_account(&self) -> Option<&str> {
         let idx = self.list_state.selected()?;
-        let account = self.accounts.get(idx)?;
+        self.accounts.get(idx).map(String::as_str)
+    }
+
+    fn selected_acknowledgement(&self) -> Option<&adzuki_acknowledge::Acknowledgement> {
+        let account = self.selected_account()?;
         self.acknowledgements.acknowledgements.get(account)
+    }
+
+    fn selected_tx_id(&self) -> Option<usize> {
+        let idx = self.tx_list_state.selected()?;
+        self.current_tx_ids.get(idx).copied()
+    }
+
+    fn refresh_current_transactions(&mut self) {
+        let Some(account) = self.selected_account().map(str::to_string) else {
+            self.current_tx_ids.clear();
+            self.tx_list_state.select(None);
+            return;
+        };
+
+        self.current_tx_ids = self.acknowledgements.donor_tx_ids(&account);
+        if self.current_tx_ids.is_empty() {
+            self.tx_list_state.select(None);
+        } else {
+            let clamped = self
+                .tx_list_state
+                .selected()
+                .map_or(0, |i| i.min(self.current_tx_ids.len() - 1));
+            self.tx_list_state.select(Some(clamped));
+        }
     }
 
     fn update_current_email(&mut self) {
@@ -359,7 +432,7 @@ impl App {
         self.last_wrap_width = width;
         if let Some(ack) = self.selected_acknowledgement() {
             let email_addr = ack.email.clone().unwrap_or_default();
-            let rendered = crate::email::render_email(ack);
+            let rendered = email::render_email(ack);
             self.to_box.state.set_lines(vec![email_addr]);
             self.body_box.state.set_lines(wrap_text(&rendered, width));
             let new_width = self.body_box.inner_area().width as usize;
@@ -378,6 +451,18 @@ impl App {
             .set_lines(vec![EMAIL_SUBJECT.to_string()]);
     }
 
+    fn select_account_index(&mut self, index: usize) {
+        if index >= self.accounts.len() {
+            return;
+        }
+        if self.list_state.selected() != Some(index) {
+            self.list_state.select(Some(index));
+            self.tx_list_state.select(Some(0));
+            self.refresh_current_transactions();
+            self.update_current_email();
+        }
+    }
+
     fn next_account(&mut self) {
         if self.accounts.is_empty() {
             return;
@@ -386,10 +471,7 @@ impl App {
             Some(i) => (i + 1).min(self.accounts.len() - 1),
             None => 0,
         };
-        if self.list_state.selected() != Some(next) {
-            self.list_state.select(Some(next));
-            self.update_current_email();
-        }
+        self.select_account_index(next);
     }
 
     fn previous_account(&mut self) {
@@ -400,9 +482,265 @@ impl App {
             Some(i) => i.saturating_sub(1),
             None => 0,
         };
-        if self.list_state.selected() != Some(prev) {
-            self.list_state.select(Some(prev));
-            self.update_current_email();
+        self.select_account_index(prev);
+    }
+
+    fn next_tx(&mut self) {
+        let len = self.current_tx_ids.len();
+        if len <= 1 {
+            return;
+        }
+        let next = match self.tx_list_state.selected() {
+            Some(i) => (i + 1) % len,
+            None => 0,
+        };
+        self.tx_list_state.select(Some(next));
+    }
+
+    fn previous_tx(&mut self) {
+        let len = self.current_tx_ids.len();
+        if len <= 1 {
+            return;
+        }
+        let prev = match self.tx_list_state.selected() {
+            Some(i) => (i + len - 1) % len,
+            None => 0,
+        };
+        self.tx_list_state.select(Some(prev));
+    }
+
+    fn advance_to_next_unstaged_donor(&mut self) {
+        let len = self.accounts.len();
+        if len == 0 {
+            return;
+        }
+        let start = self.list_state.selected().unwrap_or(0);
+        for offset in 1..=len {
+            let idx = (start + offset) % len;
+            let account = &self.accounts[idx];
+            if !self.acknowledgements.is_donor_fully_staged(account) {
+                self.select_account_index(idx);
+                return;
+            }
+        }
+    }
+
+    fn advance_to_next_unstaged_tx_in_donor(&mut self) {
+        let len = self.current_tx_ids.len();
+        if len <= 1 {
+            return;
+        }
+        let start = self.tx_list_state.selected().unwrap_or(0);
+        for offset in 1..=len {
+            let idx = (start + offset) % len;
+            let tx_id = self.current_tx_ids[idx];
+            if !self.acknowledgements.is_staged(tx_id) {
+                self.tx_list_state.select(Some(idx));
+                return;
+            }
+        }
+    }
+
+    fn toggle_stage_selected_donor(&mut self) {
+        let Some(account) = self.selected_account().map(str::to_string) else {
+            return;
+        };
+        let (staged_now, count) = self.acknowledgements.toggle_donor(&account);
+        if staged_now {
+            self.set_status(
+                StatusLevel::Success,
+                format!(
+                    "Staged {count} transaction(s) for {account} ({} staged total). Press 'w' to write.",
+                    self.acknowledgements.staged_count()
+                ),
+            );
+            self.advance_to_next_unstaged_donor();
+        } else {
+            self.set_status(
+                StatusLevel::Info,
+                format!(
+                    "Unstaged {count} transaction(s) for {account} ({} staged remaining).",
+                    self.acknowledgements.staged_count()
+                ),
+            );
+        }
+    }
+
+    fn toggle_stage_selected_tx(&mut self) {
+        let Some(tx_id) = self.selected_tx_id() else {
+            return;
+        };
+        let tx = &self.acknowledgements.transactions[tx_id];
+        let tx_date = tx.date;
+        let tx_narration = tx.narration.clone();
+
+        match self.acknowledgements.toggle_transaction(tx_id) {
+            Ok(true) => {
+                self.set_status(
+                    StatusLevel::Success,
+                    format!(
+                        "Staged {tx_date} \"{tx_narration}\" ({} staged total). Press 'w' to write.",
+                        self.acknowledgements.staged_count()
+                    ),
+                );
+                self.advance_to_next_unstaged_tx_in_donor();
+            }
+            Ok(false) => {
+                self.set_status(
+                    StatusLevel::Info,
+                    format!(
+                        "Unstaged {tx_date} \"{tx_narration}\" ({} staged remaining).",
+                        self.acknowledgements.staged_count()
+                    ),
+                );
+            }
+            Err(err) => {
+                self.set_status(StatusLevel::Error, format!("Could not stage: {err}"));
+            }
+        }
+    }
+
+    fn unstage_selected(&mut self) {
+        if let Some(tx_id) = self.selected_tx_id()
+            && self.acknowledgements.unstage_transaction(tx_id)
+        {
+            let tx = &self.acknowledgements.transactions[tx_id];
+            self.set_status(
+                StatusLevel::Info,
+                format!(
+                    "Unstaged {} \"{}\" ({} staged remaining).",
+                    tx.date,
+                    tx.narration,
+                    self.acknowledgements.staged_count()
+                ),
+            );
+            return;
+        }
+
+        if let Some(account) = self.selected_account().map(str::to_string) {
+            let removed = self.acknowledgements.unstage_donor(&account);
+            if removed > 0 {
+                self.set_status(
+                    StatusLevel::Info,
+                    format!(
+                        "Unstaged {removed} transaction(s) for {account} ({} staged remaining).",
+                        self.acknowledgements.staged_count()
+                    ),
+                );
+            }
+        }
+    }
+
+    fn stage_all(&mut self) {
+        let added = self.acknowledgements.stage_all();
+        if added > 0 {
+            self.set_status(
+                StatusLevel::Success,
+                format!(
+                    "Staged {added} remaining transaction(s) ({} staged total). Press 'w' to write.",
+                    self.acknowledgements.staged_count()
+                ),
+            );
+        } else {
+            self.set_status(
+                StatusLevel::Info,
+                "All unacknowledged transactions are already staged.",
+            );
+        }
+    }
+
+    fn sync_after_reload(&mut self, previous_account: Option<String>, previous_idx: Option<usize>) {
+        self.accounts = self
+            .acknowledgements
+            .acknowledgements
+            .keys()
+            .cloned()
+            .collect();
+        self.accounts.sort();
+
+        if self.accounts.is_empty() {
+            self.list_state.select(None);
+        } else if let Some(prev_acct) = previous_account
+            && let Some(pos) = self.accounts.iter().position(|a| a == &prev_acct)
+        {
+            self.list_state.select(Some(pos));
+        } else {
+            let clamped = previous_idx.map_or(0, |i| i.min(self.accounts.len() - 1));
+            self.list_state.select(Some(clamped));
+        }
+
+        self.tx_list_state.select(Some(0));
+        self.refresh_current_transactions();
+        self.update_current_email();
+    }
+
+    fn write_staged(&mut self) {
+        if self.acknowledgements.staged_count() == 0 {
+            self.set_status(StatusLevel::Info, "Nothing staged to write.");
+            return;
+        }
+
+        let previous_account = self.selected_account().map(str::to_string);
+        let previous_idx = self.list_state.selected();
+
+        match self.acknowledgements.apply_staged() {
+            Ok(summary) => {
+                let file_count = summary.modified_files.len();
+                let ack_count = summary.acknowledged_count;
+                match self.acknowledgements.reload() {
+                    Ok(()) => {
+                        self.sync_after_reload(previous_account, previous_idx);
+                        self.set_status(
+                            StatusLevel::Success,
+                            format!(
+                                "Marked {ack_count} transaction(s) as #acknowledged across {file_count} file(s) and reloaded."
+                            ),
+                        );
+                    }
+                    Err(err) => {
+                        self.set_status(
+                            StatusLevel::Error,
+                            format!("Wrote files, but reload failed: {err}"),
+                        );
+                    }
+                }
+            }
+            Err(err) => {
+                self.set_status(StatusLevel::Error, format!("Write aborted: {err}"));
+            }
+        }
+    }
+
+    fn reload_ledger(&mut self, force: bool) {
+        if !force && self.acknowledgements.staged_count() > 0 {
+            self.set_status(
+                StatusLevel::Warning,
+                format!(
+                    "{} staged transaction(s) would be discarded. Press 'w' to write or 'R' to discard and reload.",
+                    self.acknowledgements.staged_count()
+                ),
+            );
+            return;
+        }
+
+        let previous_account = self.selected_account().map(str::to_string);
+        let previous_idx = self.list_state.selected();
+
+        match self.acknowledgements.reload() {
+            Ok(()) => {
+                self.sync_after_reload(previous_account, previous_idx);
+                self.set_status(
+                    StatusLevel::Info,
+                    format!(
+                        "Reloaded: {} donor(s), {} unacknowledged transaction(s).",
+                        self.accounts.len(),
+                        self.acknowledgements.total_transaction_count()
+                    ),
+                );
+            }
+            Err(err) => {
+                self.set_status(StatusLevel::Error, format!("Reload failed: {err}"));
+            }
         }
     }
 
@@ -412,6 +750,86 @@ impl App {
 
     fn selected_text(&self) -> Option<String> {
         self.focused_box().selected_text()
+    }
+
+    fn handle_key(&mut self, key: KeyEvent) {
+        if key.kind != KeyEventKind::Press {
+            return;
+        }
+
+        if is_ctrl_a(&key) {
+            self.select_all();
+            return;
+        }
+
+        if key.code == KeyCode::Char('c') && has_ctrl(&key) {
+            if let Some(text) = self.selected_text() {
+                match copy_to_clipboard(&text) {
+                    ClipboardResult::Success => {
+                        self.set_status(StatusLevel::Info, "Copied selection to clipboard.")
+                    }
+                    ClipboardResult::Error(err) => {
+                        self.set_status(StatusLevel::Error, format!("Clipboard copy failed: {err}"))
+                    }
+                    ClipboardResult::NotAvailable => {
+                        self.set_status(StatusLevel::Warning, "Clipboard is not available.")
+                    }
+                }
+            }
+            return;
+        }
+
+        if has_ctrl(&key) {
+            return;
+        }
+
+        match key.code {
+            KeyCode::Char('q') => {
+                if self.acknowledgements.staged_count() > 0 {
+                    self.set_status(
+                        StatusLevel::Warning,
+                        format!(
+                            "{} staged transaction(s) not written yet! Press 'w' to write or 'Q' to quit without saving.",
+                            self.acknowledgements.staged_count()
+                        ),
+                    );
+                } else {
+                    self.should_quit = true;
+                }
+            }
+            KeyCode::Char('Q') => {
+                self.should_quit = true;
+            }
+            KeyCode::Char('j') | KeyCode::Char('n') => self.next_account(),
+            KeyCode::Char('k') | KeyCode::Char('p') => self.previous_account(),
+            KeyCode::Char(']') | KeyCode::Char('l') => self.next_tx(),
+            KeyCode::Char('[') | KeyCode::Char('h') => self.previous_tx(),
+            KeyCode::Enter => self.toggle_stage_selected_donor(),
+            KeyCode::Char(' ') => self.toggle_stage_selected_tx(),
+            KeyCode::Char('u') | KeyCode::Backspace => self.unstage_selected(),
+            KeyCode::Char('a') => self.stage_all(),
+            KeyCode::Char('w') => self.write_staged(),
+            KeyCode::Char('r') => self.reload_ledger(false),
+            KeyCode::Char('R') => self.reload_ledger(true),
+            KeyCode::Tab => {
+                self.focus_manager.next();
+                let id = self.focused_widget_id();
+                self.set_focus(id);
+            }
+            KeyCode::BackTab => {
+                self.focus_manager.prev();
+                let id = self.focused_widget_id();
+                self.set_focus(id);
+            }
+            KeyCode::Esc => {
+                self.clear_selections();
+            }
+            _ => {
+                let focused = self.focused_box_mut();
+                let visible_height = focused.inner_area().height as usize;
+                handle_scrollable_content_key(&mut focused.state, &key, visible_height);
+            }
+        }
     }
 
     fn handle_mouse_event(&mut self, mouse: crossterm::event::MouseEvent) {
@@ -425,6 +843,20 @@ impl App {
                         target_box.selection = Some((pos, pos));
                     } else {
                         target_box.selection = None;
+                    }
+                } else if rect_contains_inner(self.accounts_area, mouse.column, mouse.row) {
+                    self.dragging_widget = None;
+                    let clicked = self.list_state.offset()
+                        + (mouse.row - (self.accounts_area.y + 1)) as usize;
+                    if clicked < self.accounts.len() {
+                        self.select_account_index(clicked);
+                    }
+                } else if rect_contains_inner(self.tx_list_area, mouse.column, mouse.row) {
+                    self.dragging_widget = None;
+                    let clicked = self.tx_list_state.offset()
+                        + (mouse.row - (self.tx_list_area.y + 1)) as usize;
+                    if clicked < self.current_tx_ids.len() {
+                        self.tx_list_state.select(Some(clicked));
                     }
                 } else {
                     self.dragging_widget = None;
@@ -469,94 +901,40 @@ impl App {
         }
     }
 
-    // 3. Drive the core application loop
     fn run(mut self, mut terminal: DefaultTerminal) -> color_eyre::Result<()> {
-        // TODO: load in the background and display a spinner.
-        let cli = Cli::parse();
-        let acknowledgements = crate::Acknowledgements::from_beancount(cli.beancount_path)
-            .map_err(|e| color_eyre::eyre::eyre!(e))?;
-        self = Self::with_acknowledgements(acknowledgements);
-
         while !self.should_quit {
-            // Render Frame
             terminal.draw(|frame| self.draw(frame))?;
 
-            // Read event
             match event::read()? {
-                // Key Handlers
-                Event::Key(key) if key.kind == event::KeyEventKind::Press => {
-                    if key.code == KeyCode::Char('q') && !has_ctrl(&key) {
-                        self.should_quit = true;
-                    } else if matches!(key.code, KeyCode::Char('n') | KeyCode::Char('j'))
-                        && !has_ctrl(&key)
-                    {
-                        self.next_account();
-                    } else if matches!(key.code, KeyCode::Char('p') | KeyCode::Char('k'))
-                        && !has_ctrl(&key)
-                    {
-                        self.previous_account();
-                    } else if key.code == KeyCode::Tab {
-                        self.focus_manager.next();
-                        let id = self.focused_widget_id();
-                        self.set_focus(id);
-                    } else if key.code == KeyCode::BackTab {
-                        self.focus_manager.prev();
-                        let id = self.focused_widget_id();
-                        self.set_focus(id);
-                    } else if is_ctrl_a(&key) {
-                        self.select_all();
-                    } else if key.code == KeyCode::Char('c') && has_ctrl(&key) {
-                        if let Some(text) = self.selected_text() {
-                            let _ = copy_to_clipboard(&text);
-                        }
-                    } else if key.code == KeyCode::Esc {
-                        self.clear_selections();
-                    } else {
-                        let focused = self.focused_box_mut();
-                        let visible_height = focused.inner_area().height as usize;
-                        handle_scrollable_content_key(&mut focused.state, &key, visible_height);
-                    }
-                }
-
-                // Mouse Interceptor Pipelines
-                Event::Mouse(mouse) => {
-                    self.handle_mouse_event(mouse);
-                }
+                Event::Key(key) => self.handle_key(key),
+                Event::Mouse(mouse) => self.handle_mouse_event(mouse),
                 _ => {}
             }
         }
         Ok(())
     }
 
-    // 4. UI Layout Definition
     fn draw(&mut self, frame: &mut Frame) {
-        let columns = Layout::default()
-            .direction(Direction::Horizontal)
-            .constraints([Constraint::Percentage(30), Constraint::Percentage(70)])
+        let root_chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Min(0), Constraint::Length(2)])
             .split(frame.area());
 
-        let items: Vec<ListItem> = self
-            .accounts
-            .iter()
-            .map(|account| ListItem::new(account.as_str()))
-            .collect();
-        let list = List::new(items)
-            .block(Block::default().borders(Borders::ALL).title("Accounts"))
-            .highlight_style(
-                Style::default()
-                    .fg(Color::Black)
-                    .bg(Color::Yellow)
-                    .add_modifier(Modifier::BOLD),
-            )
-            .highlight_symbol("> ");
-        frame.render_stateful_widget(list, columns[0], &mut self.list_state);
+        let columns = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Percentage(35), Constraint::Percentage(65)])
+            .split(root_chunks[0]);
+
+        self.draw_accounts_list(frame, columns[0]);
 
         let right_chunks = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
                 Constraint::Length(3),
                 Constraint::Length(3),
-                Constraint::Min(0),
+                Constraint::Min(8),
+                Constraint::Length(7),
+                Constraint::Length(8),
             ])
             .split(columns[1]);
 
@@ -575,21 +953,298 @@ impl App {
         self.subject_box
             .render(frame, right_chunks[1], subject_focused);
         self.body_box.render(frame, right_chunks[2], body_focused);
+
+        self.draw_transactions_panel(frame, right_chunks[3]);
+        self.draw_preview_panel(frame, right_chunks[4]);
+        self.draw_footer(frame, root_chunks[1]);
+    }
+
+    fn draw_accounts_list(&mut self, frame: &mut Frame, area: Rect) {
+        self.accounts_area = area;
+
+        let items: Vec<ListItem> = self
+            .accounts
+            .iter()
+            .map(|account| {
+                let total = self.acknowledgements.donor_tx_ids(account).len();
+                let staged = self.acknowledgements.donor_staged_count(account);
+                let (badge, badge_style) = if total > 0 && staged == total {
+                    (
+                        "[STAGED]".to_string(),
+                        Style::default()
+                            .fg(Color::Green)
+                            .add_modifier(Modifier::BOLD),
+                    )
+                } else if staged > 0 {
+                    (
+                        format!("[{staged}/{total}]"),
+                        Style::default()
+                            .fg(Color::Yellow)
+                            .add_modifier(Modifier::BOLD),
+                    )
+                } else {
+                    (format!("[0/{total}]"), Style::default().fg(Color::Cyan))
+                };
+
+                let line = Line::from(vec![
+                    Span::styled(format!("{badge:<8} "), badge_style),
+                    Span::raw(account.as_str()),
+                ]);
+                ListItem::new(line)
+            })
+            .collect();
+
+        let title = format!(
+            "Donors ({} total, {}/{} tx staged)",
+            self.accounts.len(),
+            self.acknowledgements.staged_count(),
+            self.acknowledgements.total_transaction_count()
+        );
+        let list = List::new(items)
+            .block(Block::default().borders(Borders::ALL).title(title))
+            .highlight_style(
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+            )
+            .highlight_symbol("> ");
+        frame.render_stateful_widget(list, area, &mut self.list_state);
+    }
+
+    fn draw_transactions_panel(&mut self, frame: &mut Frame, area: Rect) {
+        self.tx_list_area = area;
+
+        let Some(account) = self.selected_account().map(str::to_string) else {
+            let empty = Paragraph::new("No donor selected.")
+                .block(Block::default().borders(Borders::ALL).title("Transactions"));
+            frame.render_widget(empty, area);
+            return;
+        };
+
+        let items: Vec<ListItem> = self
+            .current_tx_ids
+            .iter()
+            .map(|&tx_id| {
+                let tx = &self.acknowledgements.transactions[tx_id];
+                let staged = self.acknowledgements.is_staged(tx_id);
+                let (badge, badge_style) = if staged {
+                    (
+                        "[STAGED]",
+                        Style::default()
+                            .fg(Color::Green)
+                            .add_modifier(Modifier::BOLD),
+                    )
+                } else {
+                    ("[ ]", Style::default().fg(Color::DarkGray))
+                };
+
+                let amount = self
+                    .acknowledgements
+                    .donor_amount_summary_for_tx(&account, tx_id);
+                let file_ref = format!(
+                    "{}:{}",
+                    short_path(&tx.location.path, &self.acknowledgements.root_path),
+                    tx.location.line
+                );
+
+                let line = Line::from(vec![
+                    Span::styled(format!("{badge:<8} "), badge_style),
+                    Span::raw(format!("{} ", tx.date)),
+                    Span::styled(format!("{amount} "), Style::default().fg(Color::Green)),
+                    Span::raw(format!("\"{}\" ", tx.narration)),
+                    Span::styled(format!("[{file_ref}]"), Style::default().fg(Color::DarkGray)),
+                ]);
+                ListItem::new(line)
+            })
+            .collect();
+
+        let staged_for_donor = self.acknowledgements.donor_staged_count(&account);
+        let title = format!(
+            "Transactions ({}/{} staged — [/] to cycle, Space: toggle)",
+            staged_for_donor,
+            self.current_tx_ids.len()
+        );
+        let list = List::new(items)
+            .block(Block::default().borders(Borders::ALL).title(title))
+            .highlight_style(
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            )
+            .highlight_symbol("> ");
+        frame.render_stateful_widget(list, area, &mut self.tx_list_state);
+    }
+
+    fn draw_preview_panel(&self, frame: &mut Frame, area: Rect) {
+        let mut lines: Vec<Line> = Vec::new();
+        let mut title = "Transaction Preview".to_string();
+
+        if let Some(tx_id) = self.selected_tx_id()
+            && let Some(tx) = self.acknowledgements.transactions.get(tx_id)
+        {
+            let file_ref = format!(
+                "{}:{}",
+                short_path(&tx.location.path, &self.acknowledgements.root_path),
+                tx.location.line
+            );
+            let staged = self.acknowledgements.is_staged(tx_id);
+            let status_tag = if staged {
+                "[STAGED]"
+            } else {
+                "[Preview: + #acknowledged]"
+            };
+            title = format!("Transaction Preview ({file_ref}) {status_tag}");
+
+            let preview = self
+                .acknowledgements
+                .preview_acknowledged(tx_id)
+                .unwrap_or_else(|| tx.raw_text.clone());
+
+            let orig_lines: Vec<&str> = tx.raw_text.lines().collect();
+            for (idx, preview_line) in preview.lines().enumerate() {
+                if let Some(&orig_line) = orig_lines.get(idx)
+                    && orig_line != preview_line
+                {
+                    lines.push(highlight_line_insertion(orig_line, preview_line));
+                } else {
+                    lines.push(Line::from(preview_line.to_string()));
+                }
+            }
+        } else {
+            lines.push(Line::from(Span::styled(
+                "No transaction selected.",
+                Style::default().fg(Color::DarkGray),
+            )));
+        }
+
+        let widget = Paragraph::new(lines)
+            .block(Block::default().borders(Borders::ALL).title(title))
+            .wrap(Wrap { trim: false });
+        frame.render_widget(widget, area);
+    }
+
+    fn draw_footer(&self, frame: &mut Frame, area: Rect) {
+        let status_style = match self.status.level {
+            StatusLevel::Info => Style::default().fg(Color::White),
+            StatusLevel::Success => Style::default()
+                .fg(Color::Green)
+                .add_modifier(Modifier::BOLD),
+            StatusLevel::Warning => Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+            StatusLevel::Error => Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+        };
+
+        let help_line = Line::from(vec![
+            Span::styled("j/k", Style::default().add_modifier(Modifier::BOLD)),
+            Span::raw(": Donor  "),
+            Span::styled("[/]", Style::default().add_modifier(Modifier::BOLD)),
+            Span::raw(": Tx  "),
+            Span::styled("Enter", Style::default().add_modifier(Modifier::BOLD)),
+            Span::raw(": Stage donor  "),
+            Span::styled("Space", Style::default().add_modifier(Modifier::BOLD)),
+            Span::raw(": Toggle tx  "),
+            Span::styled("a", Style::default().add_modifier(Modifier::BOLD)),
+            Span::raw(": Stage all  "),
+            Span::styled("u", Style::default().add_modifier(Modifier::BOLD)),
+            Span::raw(": Unstage  "),
+            Span::styled("w", Style::default().add_modifier(Modifier::BOLD)),
+            Span::raw(": Write  "),
+            Span::styled("r", Style::default().add_modifier(Modifier::BOLD)),
+            Span::raw(": Reload  "),
+            Span::styled("q", Style::default().add_modifier(Modifier::BOLD)),
+            Span::raw(": Quit"),
+        ]);
+
+        let footer = Paragraph::new(vec![
+            Line::from(Span::styled(&self.status.text, status_style)),
+            help_line,
+        ]);
+        frame.render_widget(footer, area);
     }
 }
 
+fn rect_contains_inner(area: Rect, column: u16, row: u16) -> bool {
+    area.width > 2
+        && area.height > 2
+        && column > area.x
+        && column < area.x + area.width - 1
+        && row > area.y
+        && row < area.y + area.height - 1
+}
+
+/// Highlight the inserted substring between `original` and `updated` in bold green.
+fn highlight_line_insertion(original: &str, updated: &str) -> Line<'static> {
+    let prefix_bytes = original
+        .char_indices()
+        .zip(updated.char_indices())
+        .take_while(|((_, a), (_, b))| a == b)
+        .map(|((_, a), (idx, _))| idx + a.len_utf8())
+        .last()
+        .unwrap_or(0);
+
+    let orig_rem = &original[prefix_bytes..];
+    let upd_rem = &updated[prefix_bytes..];
+
+    let suffix_bytes = orig_rem
+        .chars()
+        .rev()
+        .zip(upd_rem.chars().rev())
+        .take_while(|(a, b)| a == b)
+        .map(|(a, _)| a.len_utf8())
+        .sum::<usize>();
+
+    let ins_start = prefix_bytes;
+    let ins_end = updated.len().saturating_sub(suffix_bytes);
+
+    if ins_start >= ins_end {
+        return Line::from(updated.to_string());
+    }
+
+    let inserted = &updated[ins_start..ins_end];
+    let trim_leading = inserted.len() - inserted.trim_start().len();
+    let trim_trailing = inserted.len() - inserted.trim_end().len();
+    let hl_start = ins_start + trim_leading;
+    let hl_end = ins_end.saturating_sub(trim_trailing);
+
+    if hl_start >= hl_end {
+        return Line::from(updated.to_string());
+    }
+
+    Line::from(vec![
+        Span::raw(updated[..hl_start].to_string()),
+        Span::styled(
+            updated[hl_start..hl_end].to_string(),
+            Style::default()
+                .fg(Color::Green)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::raw(updated[hl_end..].to_string()),
+    ])
+}
+
 #[derive(Parser)]
-#[command(version, about, long_about = None)]
+#[command(
+    version,
+    about = "Interactively review donor acknowledgements and mark transactions as #acknowledged"
+)]
 struct Cli {
+    /// Path to the root Beancount ledger file.
     beancount_path: PathBuf,
 }
 
 fn main() -> color_eyre::Result<()> {
     color_eyre::install()?;
+    let cli = Cli::parse();
+    let acknowledgements = Acknowledgements::from_beancount(cli.beancount_path)
+        .map_err(|e| color_eyre::eyre::eyre!(e))?;
+
     let terminal = ratatui::init();
     let _ = enable_mouse_capture(&mut io::stdout());
 
-    let app = App::new();
+    let app = App::with_acknowledgements(acknowledgements);
     let app_result = app.run(terminal);
 
     // Standard cleanup routines (restores terminal raw mode & cursor state)
@@ -603,6 +1258,8 @@ fn main() -> color_eyre::Result<()> {
 mod tests {
     use super::*;
     use crossterm::event::{KeyModifiers, MouseEvent};
+    use std::fs;
+    use tempfile::tempdir;
 
     fn get_test_data_path(filename: &str) -> PathBuf {
         let mut path = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
@@ -610,6 +1267,10 @@ mod tests {
         path.push("data");
         path.push(filename);
         path
+    }
+
+    fn key(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
     }
 
     #[test]
@@ -725,9 +1386,8 @@ mod tests {
 
     #[test]
     fn test_account_navigation_and_email_rendering() {
-        let acks =
-            crate::Acknowledgements::from_beancount(get_test_data_path("standalone.beancount"))
-                .expect("should load standalone.beancount");
+        let acks = Acknowledgements::from_beancount(get_test_data_path("standalone.beancount"))
+            .expect("should load standalone.beancount");
         let mut app = App::with_acknowledgements(acks);
 
         assert_eq!(
@@ -778,5 +1438,106 @@ mod tests {
                 "your contribution.",
             ]
         );
+    }
+
+    #[test]
+    fn test_app_staging_unstage_and_quit_guard_workflow() {
+        let acks = Acknowledgements::from_beancount(get_test_data_path("standalone.beancount"))
+            .expect("should load standalone.beancount");
+        let mut app = App::with_acknowledgements(acks);
+
+        // Start on KowalskiJan (1 tx). Pressing Enter stages all txs for donor and advances to PérezJuan.
+        assert_eq!(app.selected_account(), Some("Income:Donor:KowalskiJan"));
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.acknowledgements.staged_count(), 1);
+        assert_eq!(app.selected_account(), Some("Income:Donor:PérezJuan"));
+        assert_eq!(app.current_tx_ids.len(), 3);
+
+        // Press Space to stage just the first transaction of PérezJuan; advances to 2nd tx within donor.
+        assert_eq!(app.tx_list_state.selected(), Some(0));
+        app.handle_key(key(KeyCode::Char(' ')));
+        assert_eq!(app.acknowledgements.staged_count(), 2);
+        assert_eq!(app.tx_list_state.selected(), Some(1));
+
+        // Cycle transactions with ] and [.
+        app.handle_key(key(KeyCode::Char(']')));
+        assert_eq!(app.tx_list_state.selected(), Some(2));
+        app.handle_key(key(KeyCode::Char('[')));
+        assert_eq!(app.tx_list_state.selected(), Some(1));
+
+        // Attempting to quit with 'q' warns instead of quitting while staged items exist.
+        app.handle_key(key(KeyCode::Char('q')));
+        assert!(!app.should_quit);
+        assert_eq!(app.status.level, StatusLevel::Warning);
+
+        // Unstage PérezJuan's first tx by moving back to tx 0 and pressing 'u'.
+        app.handle_key(key(KeyCode::Char('[')));
+        app.handle_key(key(KeyCode::Char('u')));
+        assert_eq!(app.acknowledgements.staged_count(), 1);
+
+        // Force quit with 'Q' succeeds even with staged items.
+        app.handle_key(key(KeyCode::Char('Q')));
+        assert!(app.should_quit);
+    }
+
+    #[test]
+    fn test_app_write_staged_across_split_files_and_reload() {
+        let dir = tempdir().unwrap();
+        for name in [
+            "split.beancount",
+            "split-accounts.beancount",
+            "split-transactions-1.beancount",
+            "split-transactions-2.beancount",
+        ] {
+            fs::copy(get_test_data_path(name), dir.path().join(name)).unwrap();
+        }
+
+        let root = dir.path().join("split.beancount");
+        let acks = Acknowledgements::from_beancount(root).unwrap();
+        let mut app = App::with_acknowledgements(acks);
+
+        // Stage KowalskiJan via Enter (1 tx in split-transactions-2.beancount).
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.acknowledgements.staged_count(), 1);
+
+        // Now on PérezJuan: stage just his first tx (in split-transactions-1.beancount) via Space.
+        app.handle_key(key(KeyCode::Char(' ')));
+        assert_eq!(app.acknowledgements.staged_count(), 2);
+
+        // Write with 'w' -> modifies both split files and reloads cleanly.
+        app.handle_key(key(KeyCode::Char('w')));
+        assert_eq!(app.status.level, StatusLevel::Success);
+        assert_eq!(app.acknowledgements.staged_count(), 0);
+        // KowalskiJan is gone; PérezJuan stays selected with 2 remaining donations.
+        assert_eq!(app.selected_account(), Some("Income:Donor:PérezJuan"));
+        assert_eq!(app.current_tx_ids.len(), 2);
+        assert_eq!(app.accounts.len(), 2);
+
+        let tx1 = fs::read_to_string(dir.path().join("split-transactions-1.beancount")).unwrap();
+        assert!(tx1.contains("2026-10-13 * \"check # 2343\" #acknowledged"));
+        let tx2 = fs::read_to_string(dir.path().join("split-transactions-2.beancount")).unwrap();
+        assert!(tx2.contains("2026-10-31 * \"Meeting\" \"check # 1234\" #acknowledged"));
+
+        // Now 'q' quits cleanly with nothing staged.
+        app.handle_key(key(KeyCode::Char('q')));
+        assert!(app.should_quit);
+    }
+
+    #[test]
+    fn test_highlight_line_insertion_marks_only_added_tag() {
+        let orig = "2026-10-13 * \"check\" ; note";
+        let upd = "2026-10-13 * \"check\" #acknowledged ; note";
+        let line = highlight_line_insertion(orig, upd);
+        assert_eq!(line.spans.len(), 3);
+        assert_eq!(line.spans[0].content, "2026-10-13 * \"check\" ");
+        assert_eq!(line.spans[1].content, "#acknowledged");
+        assert_eq!(line.spans[2].content, " ; note");
+
+        let orig_plain = "2026-10-13 * \"check\"";
+        let upd_plain = "2026-10-13 * \"check\" #acknowledged";
+        let line_plain = highlight_line_insertion(orig_plain, upd_plain);
+        assert_eq!(line_plain.spans[0].content, "2026-10-13 * \"check\" ");
+        assert_eq!(line_plain.spans[1].content, "#acknowledged");
+        assert_eq!(line_plain.spans[2].content, "");
     }
 }

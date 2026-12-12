@@ -1,0 +1,16 @@
+[package]
+name = "adzuki-edit"
+version = "0.1.0"
+edition = "2024"
+# Required by rustledger dependencies.
+license = "GPL-3.0-only"
+
+[dependencies]
+anyhow = "1.0.104"
+rust_decimal = "1.43.0"
+rustledger-core = "0.24.0"
+rustledger-loader = "0.24.0"
+rustledger-parser = "0.24.0"
+
+[dev-dependencies]
+tempfile = "3.26.0"
