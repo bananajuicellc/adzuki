@@ -654,7 +654,7 @@ mod tests {
         app.to_box.area = Rect::new(20, 0, 50, 3);
         app.to_box
             .state
-            .set_lines(vec!["\"Jane Smith <jane@example.com>\"".to_string()]);
+            .set_lines(vec!["Jane Smith <jane@example.com>".to_string()]);
 
         app.subject_box.area = Rect::new(20, 3, 50, 3);
         app.subject_box
@@ -687,13 +687,13 @@ mod tests {
             row: 1,
             modifiers: KeyModifiers::NONE,
         });
-        assert_eq!(app.selected_text().as_deref(), Some("\"Jane"));
+        assert_eq!(app.selected_text().as_deref(), Some("Jane "));
 
         // Ctrl+A in To box selects full email address
         app.select_all();
         assert_eq!(
             app.selected_text().as_deref(),
-            Some("\"Jane Smith <jane@example.com>\"")
+            Some("Jane Smith <jane@example.com>")
         );
 
         // Clicking in Subject box focuses Subject box and clears To box selection
@@ -742,7 +742,7 @@ mod tests {
         assert!(app.body_box.state.lines()[0].contains("Jan Kowalski"));
         assert_eq!(
             app.to_box.state.lines(),
-            &["\"Jan Kowalski <jan.kowalski@example.com>\""],
+            &["Jan Kowalski <jan.kowalski@example.com>"],
         );
         assert_eq!(app.subject_box.state.lines(), &[EMAIL_SUBJECT]);
 
