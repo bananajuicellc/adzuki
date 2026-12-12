@@ -212,8 +212,21 @@ pub fn trimmed_span(source: &str, span: Span) -> Span {
 /// If `#<tag>` is already present as a standalone tag on the transaction header,
 /// returns `raw_text` unchanged.
 pub fn add_tag_to_transaction(raw_text: &str, tag: &str) -> String {
-    let tag = tag.strip_prefix('#').unwrap_or(tag);
-    if raw_text.is_empty() || tag.is_empty() {
+    add_header_marker_to_transaction(raw_text, '#', tag.strip_prefix('#').unwrap_or(tag))
+}
+
+/// Append `^<link>` to a Beancount transaction's header line while preserving
+/// existing tags, links, inline comments, multiline quoted narrations, and line
+/// endings.
+///
+/// If `^<link>` is already present as a standalone link on the transaction header,
+/// returns `raw_text` unchanged.
+pub fn add_link_to_transaction(raw_text: &str, link: &str) -> String {
+    add_header_marker_to_transaction(raw_text, '^', link.strip_prefix('^').unwrap_or(link))
+}
+
+fn add_header_marker_to_transaction(raw_text: &str, sigil: char, value: &str) -> String {
+    if raw_text.is_empty() || value.is_empty() {
         return raw_text.to_string();
     }
 
@@ -244,7 +257,7 @@ pub fn add_tag_to_transaction(raw_text: &str, tag: &str) -> String {
     let trimmed_end = header_code.trim_end_matches([' ', '\t']).len();
     let prefix = &raw_text[..trimmed_end];
 
-    if header_has_tag(prefix, tag) {
+    if header_has_marker(prefix, sigil, value) {
         return raw_text.to_string();
     }
 
@@ -257,13 +270,13 @@ pub fn add_tag_to_transaction(raw_text: &str, tag: &str) -> String {
         } else {
             ws_between
         };
-        format!("{prefix} #{tag}{sep}{rest}")
+        format!("{prefix} {sigil}{value}{sep}{rest}")
     } else {
-        format!("{prefix} #{tag}{rest}")
+        format!("{prefix} {sigil}{value}{rest}")
     }
 }
 
-fn header_has_tag(header_code: &str, tag: &str) -> bool {
+fn header_has_marker(header_code: &str, sigil: char, value: &str) -> bool {
     let mut in_quotes = false;
     let mut escaped = false;
     let mut token_start: Option<usize> = None;
@@ -282,14 +295,14 @@ fn header_has_tag(header_code: &str, tag: &str) -> bool {
 
         if ch == '"' {
             if let Some(start) = token_start.take()
-                && header_code[start..idx].strip_prefix('#') == Some(tag)
+                && header_code[start..idx].strip_prefix(sigil) == Some(value)
             {
                 return true;
             }
             in_quotes = true;
         } else if ch.is_whitespace() {
             if let Some(start) = token_start.take()
-                && header_code[start..idx].strip_prefix('#') == Some(tag)
+                && header_code[start..idx].strip_prefix(sigil) == Some(value)
             {
                 return true;
             }
@@ -299,7 +312,7 @@ fn header_has_tag(header_code: &str, tag: &str) -> bool {
     }
 
     if let Some(start) = token_start
-        && header_code[start..].strip_prefix('#') == Some(tag)
+        && header_code[start..].strip_prefix(sigil) == Some(value)
     {
         return true;
     }
@@ -401,6 +414,34 @@ mod tests {
         assert_eq!(
             add_tag_to_transaction(with_tag, "acknowledged"),
             "2026-10-13 * \"check\" #cleared ^link-1 #acknowledged\n  Assets:Checking 10 USD"
+        );
+    }
+
+    #[test]
+    fn test_add_link_simple_idempotent_and_with_comments() {
+        let simple = "\
+2026-10-26 * \"transfer\" #cleared
+  Assets:Venmo -294.10 USD
+  Assets:PendingChecking 294.10 USD";
+        let expected = "\
+2026-10-26 * \"transfer\" #cleared ^venmo-2026-10-26
+  Assets:Venmo -294.10 USD
+  Assets:PendingChecking 294.10 USD";
+        assert_eq!(add_link_to_transaction(simple, "venmo-2026-10-26"), expected);
+        assert_eq!(
+            add_link_to_transaction(expected, "venmo-2026-10-26"),
+            expected
+        );
+        assert_eq!(
+            add_link_to_transaction(expected, "^venmo-2026-10-26"),
+            expected
+        );
+
+        let with_comment =
+            "2026-10-26 * \"transfer ; ^venmo-2026-10-26\"  ; note\n  Assets:Venmo -10 USD";
+        assert_eq!(
+            add_link_to_transaction(with_comment, "venmo-2026-10-26"),
+            "2026-10-26 * \"transfer ; ^venmo-2026-10-26\" ^venmo-2026-10-26  ; note\n  Assets:Venmo -10 USD"
         );
     }
 
