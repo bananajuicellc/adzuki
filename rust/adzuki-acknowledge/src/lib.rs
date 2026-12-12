@@ -133,20 +133,11 @@ impl Acknowledgements {
                 continue;
             }
 
-            let donor_posting_indices: Vec<usize> = tx
+            if !tx
                 .postings
                 .iter()
-                .enumerate()
-                .filter_map(|(idx, p)| {
-                    if p.value.account.starts_with("Income:Donor:") {
-                        Some(idx)
-                    } else {
-                        None
-                    }
-                })
-                .collect();
-
-            if donor_posting_indices.is_empty() {
+                .any(|p| p.value.account.starts_with("Income:Donor:"))
+            {
                 continue;
             }
 
@@ -168,9 +159,12 @@ impl Acknowledgements {
                 raw_text,
             });
 
-            for idx in donor_posting_indices {
-                let posting = &tx.postings[idx].value;
+            for (idx, spanned_posting) in tx.postings.iter().enumerate() {
+                let posting = &spanned_posting.value;
                 let account = posting.account.as_str();
+                if !account.starts_with("Income:Donor:") {
+                    continue;
+                }
                 let Some(units) = resolve_posting_amount(&tx.postings, idx) else {
                     bail!(
                         "Could not resolve posting amount for {} at {}:{}",
@@ -255,16 +249,32 @@ impl Acknowledgements {
         ids
     }
 
+    /// Return `(staged, total)` unique transaction counts for `account`.
+    pub fn donor_tx_counts(&self, account: &str) -> (usize, usize) {
+        let Some(ack) = self.acknowledgements.get(account) else {
+            return (0, 0);
+        };
+        let mut seen = HashSet::new();
+        let mut total = 0;
+        let mut staged = 0;
+        for donation in &ack.donations {
+            if seen.insert(donation.tx_id) {
+                total += 1;
+                if self.is_staged(donation.tx_id) {
+                    staged += 1;
+                }
+            }
+        }
+        (staged, total)
+    }
+
     pub fn donor_staged_count(&self, account: &str) -> usize {
-        self.donor_tx_ids(account)
-            .into_iter()
-            .filter(|id| self.is_staged(*id))
-            .count()
+        self.donor_tx_counts(account).0
     }
 
     pub fn is_donor_fully_staged(&self, account: &str) -> bool {
-        let ids = self.donor_tx_ids(account);
-        !ids.is_empty() && ids.iter().all(|id| self.is_staged(*id))
+        let (staged, total) = self.donor_tx_counts(account);
+        total > 0 && staged == total
     }
 
     /// Format the amount(s) donated by `account` in `tx_id` for UI display.

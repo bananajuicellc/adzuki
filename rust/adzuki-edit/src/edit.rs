@@ -264,7 +264,6 @@ pub fn add_tag_to_transaction(raw_text: &str, tag: &str) -> String {
 }
 
 fn header_has_tag(header_code: &str, tag: &str) -> bool {
-    let target = format!("#{tag}");
     let mut in_quotes = false;
     let mut escaped = false;
     let mut token_start: Option<usize> = None;
@@ -283,14 +282,14 @@ fn header_has_tag(header_code: &str, tag: &str) -> bool {
 
         if ch == '"' {
             if let Some(start) = token_start.take()
-                && header_code[start..idx] == target
+                && header_code[start..idx].strip_prefix('#') == Some(tag)
             {
                 return true;
             }
             in_quotes = true;
         } else if ch.is_whitespace() {
             if let Some(start) = token_start.take()
-                && header_code[start..idx] == target
+                && header_code[start..idx].strip_prefix('#') == Some(tag)
             {
                 return true;
             }
@@ -300,7 +299,7 @@ fn header_has_tag(header_code: &str, tag: &str) -> bool {
     }
 
     if let Some(start) = token_start
-        && header_code[start..] == target
+        && header_code[start..].strip_prefix('#') == Some(tag)
     {
         return true;
     }

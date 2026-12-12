@@ -408,13 +408,17 @@ impl App {
     }
 
     fn refresh_current_transactions(&mut self) {
-        let Some(account) = self.selected_account().map(str::to_string) else {
+        let Some(account) = self
+            .list_state
+            .selected()
+            .and_then(|idx| self.accounts.get(idx))
+        else {
             self.current_tx_ids.clear();
             self.tx_list_state.select(None);
             return;
         };
 
-        self.current_tx_ids = self.acknowledgements.donor_tx_ids(&account);
+        self.current_tx_ids = self.acknowledgements.donor_tx_ids(account);
         if self.current_tx_ids.is_empty() {
             self.tx_list_state.select(None);
         } else {
@@ -542,27 +546,34 @@ impl App {
     }
 
     fn toggle_stage_selected_donor(&mut self) {
-        let Some(account) = self.selected_account().map(str::to_string) else {
+        let Some(account) = self
+            .list_state
+            .selected()
+            .and_then(|idx| self.accounts.get(idx))
+        else {
             return;
         };
-        let (staged_now, count) = self.acknowledgements.toggle_donor(&account);
-        if staged_now {
-            self.set_status(
+        let (staged_now, count) = self.acknowledgements.toggle_donor(account);
+        let (level, msg) = if staged_now {
+            (
                 StatusLevel::Success,
                 format!(
                     "Staged {count} transaction(s) for {account} ({} staged total). Press 'w' to write.",
                     self.acknowledgements.staged_count()
                 ),
-            );
-            self.advance_to_next_unstaged_donor();
+            )
         } else {
-            self.set_status(
+            (
                 StatusLevel::Info,
                 format!(
                     "Unstaged {count} transaction(s) for {account} ({} staged remaining).",
                     self.acknowledgements.staged_count()
                 ),
-            );
+            )
+        };
+        self.set_status(level, msg);
+        if staged_now {
+            self.advance_to_next_unstaged_donor();
         }
     }
 
@@ -570,29 +581,28 @@ impl App {
         let Some(tx_id) = self.selected_tx_id() else {
             return;
         };
-        let tx = &self.acknowledgements.transactions[tx_id];
-        let tx_date = tx.date;
-        let tx_narration = tx.narration.clone();
 
         match self.acknowledgements.toggle_transaction(tx_id) {
             Ok(true) => {
-                self.set_status(
-                    StatusLevel::Success,
-                    format!(
-                        "Staged {tx_date} \"{tx_narration}\" ({} staged total). Press 'w' to write.",
-                        self.acknowledgements.staged_count()
-                    ),
+                let tx = &self.acknowledgements.transactions[tx_id];
+                let msg = format!(
+                    "Staged {} \"{}\" ({} staged total). Press 'w' to write.",
+                    tx.date,
+                    tx.narration,
+                    self.acknowledgements.staged_count()
                 );
+                self.set_status(StatusLevel::Success, msg);
                 self.advance_to_next_unstaged_tx_in_donor();
             }
             Ok(false) => {
-                self.set_status(
-                    StatusLevel::Info,
-                    format!(
-                        "Unstaged {tx_date} \"{tx_narration}\" ({} staged remaining).",
-                        self.acknowledgements.staged_count()
-                    ),
+                let tx = &self.acknowledgements.transactions[tx_id];
+                let msg = format!(
+                    "Unstaged {} \"{}\" ({} staged remaining).",
+                    tx.date,
+                    tx.narration,
+                    self.acknowledgements.staged_count()
                 );
+                self.set_status(StatusLevel::Info, msg);
             }
             Err(err) => {
                 self.set_status(StatusLevel::Error, format!("Could not stage: {err}"));
@@ -605,28 +615,28 @@ impl App {
             && self.acknowledgements.unstage_transaction(tx_id)
         {
             let tx = &self.acknowledgements.transactions[tx_id];
-            self.set_status(
-                StatusLevel::Info,
-                format!(
-                    "Unstaged {} \"{}\" ({} staged remaining).",
-                    tx.date,
-                    tx.narration,
-                    self.acknowledgements.staged_count()
-                ),
+            let msg = format!(
+                "Unstaged {} \"{}\" ({} staged remaining).",
+                tx.date,
+                tx.narration,
+                self.acknowledgements.staged_count()
             );
+            self.set_status(StatusLevel::Info, msg);
             return;
         }
 
-        if let Some(account) = self.selected_account().map(str::to_string) {
-            let removed = self.acknowledgements.unstage_donor(&account);
+        if let Some(account) = self
+            .list_state
+            .selected()
+            .and_then(|idx| self.accounts.get(idx))
+        {
+            let removed = self.acknowledgements.unstage_donor(account);
             if removed > 0 {
-                self.set_status(
-                    StatusLevel::Info,
-                    format!(
-                        "Unstaged {removed} transaction(s) for {account} ({} staged remaining).",
-                        self.acknowledgements.staged_count()
-                    ),
+                let msg = format!(
+                    "Unstaged {removed} transaction(s) for {account} ({} staged remaining).",
+                    self.acknowledgements.staged_count()
                 );
+                self.set_status(StatusLevel::Info, msg);
             }
         }
     }
@@ -680,15 +690,14 @@ impl App {
             return;
         }
 
-        let previous_account = self.selected_account().map(str::to_string);
-        let previous_idx = self.list_state.selected();
-
         match self.acknowledgements.apply_staged() {
             Ok(summary) => {
                 let file_count = summary.modified_files.len();
                 let ack_count = summary.acknowledged_count;
                 match self.acknowledgements.reload() {
                     Ok(()) => {
+                        let previous_account = self.selected_account().map(str::to_string);
+                        let previous_idx = self.list_state.selected();
                         self.sync_after_reload(previous_account, previous_idx);
                         self.set_status(
                             StatusLevel::Success,
@@ -723,11 +732,10 @@ impl App {
             return;
         }
 
-        let previous_account = self.selected_account().map(str::to_string);
-        let previous_idx = self.list_state.selected();
-
         match self.acknowledgements.reload() {
             Ok(()) => {
+                let previous_account = self.selected_account().map(str::to_string);
+                let previous_idx = self.list_state.selected();
                 self.sync_after_reload(previous_account, previous_idx);
                 self.set_status(
                     StatusLevel::Info,
@@ -966,30 +974,29 @@ impl App {
             .accounts
             .iter()
             .map(|account| {
-                let total = self.acknowledgements.donor_tx_ids(account).len();
-                let staged = self.acknowledgements.donor_staged_count(account);
-                let (badge, badge_style) = if total > 0 && staged == total {
-                    (
-                        "[STAGED]".to_string(),
+                let (staged, total) = self.acknowledgements.donor_tx_counts(account);
+                let badge_span = if total > 0 && staged == total {
+                    Span::styled(
+                        "[STAGED] ",
                         Style::default()
                             .fg(Color::Green)
                             .add_modifier(Modifier::BOLD),
                     )
                 } else if staged > 0 {
-                    (
-                        format!("[{staged}/{total}]"),
+                    Span::styled(
+                        format!("{:<8} ", format!("[{staged}/{total}]")),
                         Style::default()
                             .fg(Color::Yellow)
                             .add_modifier(Modifier::BOLD),
                     )
                 } else {
-                    (format!("[0/{total}]"), Style::default().fg(Color::Cyan))
+                    Span::styled(
+                        format!("{:<8} ", format!("[0/{total}]")),
+                        Style::default().fg(Color::Cyan),
+                    )
                 };
 
-                let line = Line::from(vec![
-                    Span::styled(format!("{badge:<8} "), badge_style),
-                    Span::raw(account.as_str()),
-                ]);
+                let line = Line::from(vec![badge_span, Span::raw(account.as_str())]);
                 ListItem::new(line)
             })
             .collect();
@@ -1015,7 +1022,11 @@ impl App {
     fn draw_transactions_panel(&mut self, frame: &mut Frame, area: Rect) {
         self.tx_list_area = area;
 
-        let Some(account) = self.selected_account().map(str::to_string) else {
+        let Some(account) = self
+            .list_state
+            .selected()
+            .and_then(|idx| self.accounts.get(idx))
+        else {
             let empty = Paragraph::new("No donor selected.")
                 .block(Block::default().borders(Borders::ALL).title("Transactions"));
             frame.render_widget(empty, area);
@@ -1030,18 +1041,18 @@ impl App {
                 let staged = self.acknowledgements.is_staged(tx_id);
                 let (badge, badge_style) = if staged {
                     (
-                        "[STAGED]",
+                        "[STAGED] ",
                         Style::default()
                             .fg(Color::Green)
                             .add_modifier(Modifier::BOLD),
                     )
                 } else {
-                    ("[ ]", Style::default().fg(Color::DarkGray))
+                    ("[ ]      ", Style::default().fg(Color::DarkGray))
                 };
 
                 let amount = self
                     .acknowledgements
-                    .donor_amount_summary_for_tx(&account, tx_id);
+                    .donor_amount_summary_for_tx(account, tx_id);
                 let file_ref = format!(
                     "{}:{}",
                     short_path(&tx.location.path, &self.acknowledgements.root_path),
@@ -1049,7 +1060,7 @@ impl App {
                 );
 
                 let line = Line::from(vec![
-                    Span::styled(format!("{badge:<8} "), badge_style),
+                    Span::styled(badge, badge_style),
                     Span::raw(format!("{} ", tx.date)),
                     Span::styled(format!("{amount} "), Style::default().fg(Color::Green)),
                     Span::raw(format!("\"{}\" ", tx.narration)),
@@ -1059,7 +1070,7 @@ impl App {
             })
             .collect();
 
-        let staged_for_donor = self.acknowledgements.donor_staged_count(&account);
+        let staged_for_donor = self.acknowledgements.donor_staged_count(account);
         let title = format!(
             "Transactions ({}/{} staged — [/] to cycle, Space: toggle)",
             staged_for_donor,
@@ -1102,9 +1113,9 @@ impl App {
                 .preview_acknowledged(tx_id)
                 .unwrap_or_else(|| tx.raw_text.clone());
 
-            let orig_lines: Vec<&str> = tx.raw_text.lines().collect();
-            for (idx, preview_line) in preview.lines().enumerate() {
-                if let Some(&orig_line) = orig_lines.get(idx)
+            let mut orig_iter = tx.raw_text.lines();
+            for preview_line in preview.lines() {
+                if let Some(orig_line) = orig_iter.next()
                     && orig_line != preview_line
                 {
                     lines.push(highlight_line_insertion(orig_line, preview_line));
