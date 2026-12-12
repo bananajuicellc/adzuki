@@ -1,5 +1,8 @@
-use crate::{ClearingTx, CombineKind, PendingTx};
-use adzuki_edit::{EditBatch, FileModification};
+use crate::{
+    ClearingTx, CombineKind, DirectTx, PendingTx, PotentialErrorTx, RenderedErrorFix,
+    RenderedLinkPair, is_venmo_clearing, is_venmo_related, is_venmo_transient,
+};
+use adzuki_edit::{EditBatch, FileModification, add_link_to_transaction};
 use anyhow::Result;
 use rustledger_core::MetaValue;
 use std::collections::HashMap;
@@ -44,23 +47,7 @@ pub fn render_combined_transaction(primary: &PendingTx, clearing: &ClearingTx) -
     }
 
     // Determine indentation from the first non-empty body line (fallback to 2 spaces).
-    let indent = lines
-        .iter()
-        .skip(1)
-        .find_map(|line| {
-            let trimmed = line.trim_start();
-            if trimmed.is_empty() {
-                None
-            } else {
-                let ws_len = line.len() - trimmed.len();
-                if ws_len > 0 {
-                    Some(line[..ws_len].to_string())
-                } else {
-                    None
-                }
-            }
-        })
-        .unwrap_or_else(|| "  ".to_string());
+    let indent = detect_body_indent(&lines);
 
     // Locate the 0-based line index of the transient posting and first posting within raw_text.
     let transient_line_idx =
@@ -162,9 +149,232 @@ pub fn render_combined_transaction(primary: &PendingTx, clearing: &ClearingTx) -
     lines.join(eol)
 }
 
-/// Build validated file modifications for a set of `(primary, clearing)` pairs.
+/// Render both transactions for fixing a duplicate-posting error while keeping
+/// them as two separate transactions:
+/// - Appends `^<link>` to both transaction headers (idempotently, preserving
+///   tags, comments, and line endings).
+/// - Leaves the first (transient) transaction's metadata and postings intact.
+/// - On the second (direct) transaction:
+///   - Keeps existing metadata (such as `expense-date:`).
+///   - Adds (or updates) `venmo-description: "<first tx description>"` when
+///     either transaction is Venmo-related and the first transaction has a
+///     non-empty description.
+///   - Replaces the duplicated counterpart account posting with the first
+///     transaction's transient (`Pending*` / `Outstanding*`) account,
+///     preserving column alignment.
+pub fn render_error_fix(
+    error_tx: &PotentialErrorTx,
+    direct_tx: &DirectTx,
+    link: &str,
+) -> RenderedErrorFix {
+    let transient_tx = add_link_to_transaction(&error_tx.raw_text, link);
+
+    let linked_direct = add_link_to_transaction(&direct_tx.raw_text, link);
+    let eol = if linked_direct.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+
+    let mut lines: Vec<String> = linked_direct
+        .split('\n')
+        .map(|l| l.strip_suffix('\r').unwrap_or(l).to_string())
+        .collect();
+
+    if lines.is_empty() {
+        return RenderedErrorFix {
+            link: link.to_string(),
+            transient_tx,
+            fixed_direct_tx: linked_direct,
+            added_venmo_description: false,
+        };
+    }
+
+    let indent = detect_body_indent(&lines);
+
+    // Compute line indices from the original raw_text (adding ^link to line 0
+    // does not change any newline positions).
+    let duplicate_account = direct_tx.duplicate_account_for(error_tx.kind);
+    let duplicate_line_idx = byte_offset_to_line_index(
+        &direct_tx.raw_text,
+        direct_tx.duplicate_posting_rel_offset_for(error_tx.kind),
+    );
+    let first_posting_line_idx =
+        byte_offset_to_line_index(&direct_tx.raw_text, direct_tx.first_posting_rel_offset)
+            .unwrap_or(lines.len());
+
+    // 1. Replace the duplicated counterpart account with the transient account.
+    if let Some(idx) = duplicate_line_idx
+        && let Some(line) = lines.get_mut(idx)
+    {
+        *line = replace_account_preserving_alignment(
+            line,
+            duplicate_account,
+            &error_tx.transient_account,
+        );
+    } else {
+        for line in lines.iter_mut().skip(1) {
+            if contains_account_token(line, duplicate_account) {
+                *line = replace_account_preserving_alignment(
+                    line,
+                    duplicate_account,
+                    &error_tx.transient_account,
+                );
+                break;
+            }
+        }
+    }
+
+    // 2. When Venmo-related, insert or update `venmo-description: "..."` after
+    //    existing transaction metadata (preserving `expense-date:` etc.).
+    let mut added_venmo_description = false;
+    if is_venmo_related(error_tx, direct_tx)
+        && let Some(description) = error_tx.description()
+    {
+        let formatted_value = MetaValue::String(description).to_string();
+        let desc_line = format!("{indent}venmo-description: {formatted_value}");
+        let meta_end = first_posting_line_idx.min(lines.len());
+
+        let mut existing_desc_idx = None;
+        let mut last_meta_idx = None;
+        for (idx, line) in lines.iter().enumerate().take(meta_end).skip(1) {
+            let trimmed = line.trim_start();
+            if trimmed.starts_with("venmo-description:") {
+                existing_desc_idx = Some(idx);
+            }
+            if is_metadata_line(trimmed) {
+                last_meta_idx = Some(idx);
+            }
+        }
+
+        if let Some(idx) = existing_desc_idx {
+            lines[idx] = desc_line;
+        } else if let Some(idx) = last_meta_idx {
+            lines.insert(idx + 1, desc_line);
+        } else {
+            lines.insert(1, desc_line);
+        }
+        added_venmo_description = true;
+    }
+
+    RenderedErrorFix {
+        link: link.to_string(),
+        transient_tx,
+        fixed_direct_tx: lines.join(eol),
+        added_venmo_description,
+    }
+}
+
+/// Render both transactions for linking a non-combinable transient transaction
+/// (e.g. a Venmo payment or asset-to-asset transfer) with its clearing
+/// transaction while keeping both transactions separate:
+/// - Appends `^<link>` to both transaction headers.
+/// - Leaves all postings untouched.
+/// - Copies `expense-date:` onto the clearing transaction if present on the
+///   transient transaction and missing from the clearing transaction.
+/// - Adds (or updates) `venmo-description: "<first tx description>"` on the
+///   clearing transaction when either transaction is Venmo-related.
+pub fn render_link_pair(
+    transient_tx: &PotentialErrorTx,
+    clearing_tx: &ClearingTx,
+    link: &str,
+) -> RenderedLinkPair {
+    let linked_transient = add_link_to_transaction(&transient_tx.raw_text, link);
+
+    let linked_clearing_raw = add_link_to_transaction(&clearing_tx.raw_text, link);
+    let eol = if linked_clearing_raw.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+
+    let mut lines: Vec<String> = linked_clearing_raw
+        .split('\n')
+        .map(|l| l.strip_suffix('\r').unwrap_or(l).to_string())
+        .collect();
+
+    if lines.is_empty() {
+        return RenderedLinkPair {
+            link: link.to_string(),
+            transient_tx: linked_transient,
+            linked_clearing_tx: linked_clearing_raw,
+            added_venmo_description: false,
+        };
+    }
+
+    let indent = detect_body_indent(&lines);
+    let mut meta_end =
+        byte_offset_to_line_index(&clearing_tx.raw_text, clearing_tx.first_posting_rel_offset)
+            .unwrap_or(lines.len())
+            .min(lines.len());
+
+    // 1. Copy `expense-date:` onto the clearing transaction if the transient
+    //    transaction has one and the clearing transaction does not.
+    if let Some(expense_date) = transient_tx.expense_date {
+        let mut has_expense_date = false;
+        let mut last_meta_idx = None;
+        for (idx, line) in lines.iter().enumerate().take(meta_end).skip(1) {
+            let trimmed = line.trim_start();
+            if trimmed.starts_with("expense-date:") {
+                has_expense_date = true;
+            }
+            if is_metadata_line(trimmed) {
+                last_meta_idx = Some(idx);
+            }
+        }
+        if !has_expense_date {
+            let expense_line = format!("{indent}expense-date: {expense_date}");
+            let insert_at = last_meta_idx.map_or(1, |idx| idx + 1);
+            lines.insert(insert_at, expense_line);
+            meta_end += 1;
+        }
+    }
+
+    // 2. When Venmo-related, insert or update `venmo-description: "..."`.
+    let mut added_venmo_description = false;
+    if (is_venmo_transient(transient_tx) || is_venmo_clearing(clearing_tx))
+        && let Some(description) = transient_tx.description()
+    {
+        let formatted_value = MetaValue::String(description).to_string();
+        let desc_line = format!("{indent}venmo-description: {formatted_value}");
+
+        let mut existing_desc_idx = None;
+        let mut last_meta_idx = None;
+        for (idx, line) in lines.iter().enumerate().take(meta_end.min(lines.len())).skip(1) {
+            let trimmed = line.trim_start();
+            if trimmed.starts_with("venmo-description:") {
+                existing_desc_idx = Some(idx);
+            }
+            if is_metadata_line(trimmed) {
+                last_meta_idx = Some(idx);
+            }
+        }
+
+        if let Some(idx) = existing_desc_idx {
+            lines[idx] = desc_line;
+        } else if let Some(idx) = last_meta_idx {
+            lines.insert(idx + 1, desc_line);
+        } else {
+            lines.insert(1, desc_line);
+        }
+        added_venmo_description = true;
+    }
+
+    RenderedLinkPair {
+        link: link.to_string(),
+        transient_tx: linked_transient,
+        linked_clearing_tx: lines.join(eol),
+        added_venmo_description,
+    }
+}
+
+/// Build validated file modifications for a set of `(primary, clearing)` combine
+/// pairs, `(error_tx, direct_tx, link)` error-fix triples, and
+/// `(transient_tx, clearing_tx, link)` separate-link triples.
 pub fn build_file_modifications(
     pairs: &[(&PendingTx, &ClearingTx)],
+    fixes: &[(&PotentialErrorTx, &DirectTx, &str)],
+    links: &[(&PotentialErrorTx, &ClearingTx, &str)],
     file_sources: &HashMap<usize, (PathBuf, String)>,
 ) -> Result<Vec<FileModification>> {
     let mut batch = EditBatch::new();
@@ -175,7 +385,43 @@ pub fn build_file_modifications(
         batch.delete_directive(&clearing.location, file_sources)?;
     }
 
+    for &(error_tx, direct_tx, link) in fixes {
+        let rendered = render_error_fix(error_tx, direct_tx, link);
+        batch.replace_directive(&error_tx.location, rendered.transient_tx, file_sources)?;
+        batch.replace_directive(&direct_tx.location, rendered.fixed_direct_tx, file_sources)?;
+    }
+
+    for &(transient_tx, clearing_tx, link) in links {
+        let rendered = render_link_pair(transient_tx, clearing_tx, link);
+        batch.replace_directive(&transient_tx.location, rendered.transient_tx, file_sources)?;
+        batch.replace_directive(
+            &clearing_tx.location,
+            rendered.linked_clearing_tx,
+            file_sources,
+        )?;
+    }
+
     batch.build_modifications(file_sources)
+}
+
+fn detect_body_indent(lines: &[String]) -> String {
+    lines
+        .iter()
+        .skip(1)
+        .find_map(|line| {
+            let trimmed = line.trim_start();
+            if trimmed.is_empty() {
+                None
+            } else {
+                let ws_len = line.len() - trimmed.len();
+                if ws_len > 0 {
+                    Some(line[..ws_len].to_string())
+                } else {
+                    None
+                }
+            }
+        })
+        .unwrap_or_else(|| "  ".to_string())
 }
 
 fn byte_offset_to_line_index(text: &str, rel_offset: Option<usize>) -> Option<usize> {
