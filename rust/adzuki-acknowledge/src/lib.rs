@@ -31,7 +31,7 @@ fn extract_name(open: &Open) -> String {
 
 fn extract_email(name: &str, open: &Open) -> Option<String> {
     match open.meta.get("email") {
-        Some(MetaValue::String(email)) => Some(format!("\"{} <{}>\"", name, email)),
+        Some(MetaValue::String(email)) => Some(format!("{} <{}>", name, email)),
         _ => None,
     }
 }
@@ -224,5 +224,17 @@ mod tests {
         assert!(rendered.contains("October 23, 2026 donation of $20"));
         assert!(rendered.contains("October 28, 2026 donation of $30"));
         assert!(!rendered.contains("October 30, 2026"));
+    }
+
+    #[test]
+    fn test_from_beancount_formats_email_without_quotes() {
+        let path = get_test_data_path("standalone.beancount");
+        let acks = Acknowledgements::from_beancount(path)
+            .expect("expected to load standalone.beancount successfully");
+        let jan = &acks.acknowledgements["Income:Donor:KowalskiJan"];
+        assert_eq!(
+            jan.email.as_deref(),
+            Some("Jan Kowalski <jan.kowalski@example.com>")
+        );
     }
 }
