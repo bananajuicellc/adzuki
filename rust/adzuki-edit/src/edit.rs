@@ -194,14 +194,32 @@ pub fn write_modifications(modifications: &[FileModification]) -> Result<Vec<Pat
     Ok(modified_files)
 }
 
-/// Trim trailing `\r` and `\n` characters from a span so edits stay strictly
-/// within the directive's own text lines.
+/// Trim trailing `\r`, `\n`, blank lines, and trailing unindented (`;`) comment
+/// lines from a directive span so edits stay strictly within the directive's own
+/// text lines (preserving following section comments).
 pub fn trimmed_span(source: &str, span: Span) -> Span {
     let mut end = span.end.min(source.len());
     let bytes = source.as_bytes();
-    while end > span.start && matches!(bytes[end - 1], b'\n' | b'\r') {
-        end -= 1;
+
+    loop {
+        while end > span.start && matches!(bytes[end - 1], b'\n' | b'\r') {
+            end -= 1;
+        }
+        let mut line_start = end;
+        while line_start > span.start && bytes[line_start - 1] != b'\n' {
+            line_start -= 1;
+        }
+        if line_start <= span.start {
+            break;
+        }
+        let line = &source[line_start..end];
+        if line.trim().is_empty() || line.starts_with(';') {
+            end = line_start;
+        } else {
+            break;
+        }
     }
+
     Span::new(span.start, end)
 }
 
@@ -566,5 +584,26 @@ include \"txs.beancount\"
         batch.push(0, TextEdit::replace(Span::new(0, 16), "x".to_string()));
         batch.push(0, TextEdit::replace(Span::new(10, 20), "y".to_string()));
         assert!(batch.build_modifications(&sources).is_err());
+    }
+
+    #[test]
+    fn test_trimmed_span_excludes_trailing_top_level_comments_but_keeps_indented_comments() {
+        let src = "\
+2026-10-06 * \"AFSC cleared\"
+  Assets:Checking -150 USD
+  Liabilities:Outstanding 150 USD
+  ; indented note inside tx
+
+; Top-level section comment
+";
+        let trimmed = trimmed_span(src, Span::new(0, src.len()));
+        assert_eq!(
+            &src[trimmed.start..trimmed.end],
+            "\
+2026-10-06 * \"AFSC cleared\"
+  Assets:Checking -150 USD
+  Liabilities:Outstanding 150 USD
+  ; indented note inside tx"
+        );
     }
 }

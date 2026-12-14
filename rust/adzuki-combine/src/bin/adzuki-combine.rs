@@ -15,7 +15,7 @@ use std::path::PathBuf;
 #[derive(Parser)]
 #[command(
     version,
-    about = "Interactively combine pending income and outstanding check transactions with their clearing entries, and fix duplicate-posting errors"
+    about = "Interactively combine pending income deposits, link outstanding expense/payment pairs, and fix duplicate-posting errors"
 )]
 struct Cli {
     /// Path to the root Beancount ledger file.
@@ -89,8 +89,7 @@ fn loaded_status(workspace: &CombineWorkspace, verb: &str) -> StatusMessage {
     if pending == 0 && errors == 0 && links == 0 {
         StatusMessage {
             level: StatusLevel::Info,
-            text: "No pending/outstanding transactions, linkable pairs, or potential errors found."
-                .to_string(),
+            text: "No pending deposits, linkable pairs, or potential errors found.".to_string(),
         }
     } else if errors > 0 || links > 0 {
         let mut parts = Vec::new();
@@ -100,8 +99,10 @@ fn loaded_status(workspace: &CombineWorkspace, verb: &str) -> StatusMessage {
         if links > 0 {
             parts.push(format!("{links} linkable pair(s)"));
         }
-        parts.push(format!("{pending} pending/outstanding transaction(s)"));
-        parts.push(format!("{clearings} clearing(s)"));
+        if pending > 0 || clearings > 0 {
+            parts.push(format!("{pending} pending deposit(s)"));
+            parts.push(format!("{clearings} clearing(s)"));
+        }
         StatusMessage {
             level: if errors > 0 {
                 StatusLevel::Warning
@@ -114,7 +115,7 @@ fn loaded_status(workspace: &CombineWorkspace, verb: &str) -> StatusMessage {
         StatusMessage {
             level: StatusLevel::Info,
             text: format!(
-                "{verb}: {pending} pending/outstanding transaction(s) and {clearings} clearing transaction(s)."
+                "{verb}: {pending} pending deposit(s) and {clearings} clearing transaction(s)."
             ),
         }
     }
@@ -780,26 +781,28 @@ impl App {
             })
             .collect();
 
-        let title =
-            if self.workspace.potential_errors.is_empty() && self.workspace.linkable_txs.is_empty()
-            {
-                format!(
-                    "Pending / Outstanding Transactions ({} total, {} staged)",
-                    self.workspace.pending_txs.len(),
-                    self.workspace.staged_count()
-                )
-            } else {
-                let mut parts = Vec::new();
-                if !self.workspace.potential_errors.is_empty() {
-                    parts.push(format!("{} error(s)", self.workspace.potential_errors.len()));
-                }
-                if !self.workspace.linkable_txs.is_empty() {
-                    parts.push(format!("{} link(s)", self.workspace.linkable_txs.len()));
-                }
+        let title = if self.workspace.potential_errors.is_empty()
+            && self.workspace.linkable_txs.is_empty()
+        {
+            format!(
+                "Pending Deposits ({} total, {} staged)",
+                self.workspace.pending_txs.len(),
+                self.workspace.staged_count()
+            )
+        } else {
+            let mut parts = Vec::new();
+            if !self.workspace.potential_errors.is_empty() {
+                parts.push(format!("{} error(s)", self.workspace.potential_errors.len()));
+            }
+            if !self.workspace.linkable_txs.is_empty() {
+                parts.push(format!("{} link(s)", self.workspace.linkable_txs.len()));
+            }
+            if !self.workspace.pending_txs.is_empty() {
                 parts.push(format!("{} pending", self.workspace.pending_txs.len()));
-                parts.push(format!("{} staged", self.workspace.staged_count()));
-                format!("Transactions ({})", parts.join(", "))
-            };
+            }
+            parts.push(format!("{} staged", self.workspace.staged_count()));
+            format!("Transactions ({})", parts.join(", "))
+        };
 
         let list = List::new(items)
             .block(Block::default().borders(Borders::ALL).title(title))
@@ -1615,8 +1618,8 @@ mod tests {
             .expect("should load standalone.beancount");
         let mut app = App::new(ws);
 
-        // Index 0 is AFSC outstanding check ($150) with 2 $150 clearing candidates (AFSC ranked #1).
-        assert_eq!(app.selected_pending_id(), Some(0));
+        // Index 0 is AFSC outstanding check ($150) as a linkable pair with 2 $150 clearing candidates (AFSC ranked #1).
+        assert_eq!(app.selected_entry(), Some(ListEntry::Link(0)));
         assert_eq!(app.current_candidates.len(), 2);
 
         // Cycle candidates with Tab.
@@ -1626,12 +1629,17 @@ mod tests {
         app.handle_key(key(KeyCode::Tab));
         assert_eq!(app.candidate_list_state.selected(), Some(0));
 
-        // Press Enter to stage AFSC and auto-advance to next unstaged transaction (ComEd).
+        // Press Enter to stage AFSC link and auto-advance to next unstaged transaction (ComEd link).
         app.handle_key(key(KeyCode::Enter));
         assert_eq!(app.workspace.staged_count(), 1);
-        assert_eq!(app.selected_pending_id(), Some(1));
+        assert_eq!(app.workspace.staged_link_count(), 1);
+        assert_eq!(app.selected_entry(), Some(ListEntry::Link(1)));
         // ComEd now has only 1 remaining $150 clearing candidate.
         assert_eq!(app.current_candidates.len(), 1);
+
+        // Navigating to index 2 reaches the first combinable pending income donation.
+        app.handle_key(key(KeyCode::Char('j')));
+        assert_eq!(app.selected_pending_id(), Some(0));
 
         // Attempting to quit with 'q' warns instead of quitting while staged items exist.
         app.handle_key(key(KeyCode::Char('q')));
@@ -1640,7 +1648,8 @@ mod tests {
 
         // Navigate back to index 0 and unstage with 'u'.
         app.handle_key(key(KeyCode::Char('k')));
-        assert_eq!(app.selected_pending_id(), Some(0));
+        app.handle_key(key(KeyCode::Char('k')));
+        assert_eq!(app.selected_entry(), Some(ListEntry::Link(0)));
         app.handle_key(key(KeyCode::Char('u')));
         assert_eq!(app.workspace.staged_count(), 0);
 

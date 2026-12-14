@@ -1,6 +1,6 @@
 use crate::{
-    ClearingTx, CombineKind, DirectTx, PendingTx, PotentialErrorTx, RenderedErrorFix,
-    RenderedLinkPair, is_venmo_clearing, is_venmo_related, is_venmo_transient,
+    ClearingTx, DirectTx, PendingTx, PotentialErrorTx, RenderedErrorFix, RenderedLinkPair,
+    is_venmo_clearing, is_venmo_related, is_venmo_transient,
 };
 use adzuki_edit::{EditBatch, FileModification, add_link_to_transaction};
 use anyhow::Result;
@@ -8,20 +8,19 @@ use rustledger_core::MetaValue;
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-/// Render the combined transaction text for a pending/outstanding transaction
-/// merged with its clearing transaction.
+/// Render the combined transaction text for a pending income/donation transaction
+/// merged with its deposit clearing transaction.
 ///
 /// Preserves the primary transaction's indentation, line endings, tags, links,
 /// comments, existing metadata, and column alignment:
 /// - Updates the transaction date on the header line to the clearing/posted date
 ///   so monthly asset balance assertions match bank statements.
-/// - Inserts (or updates) `donation-date: <primary.date>` (for pending income)
-///   or `expense-date: <primary.date>` (for outstanding payments) right after
+/// - Inserts (or updates) `donation-date: <primary.date>` right after
 ///   `deposit-date:` (or after existing transaction metadata / header if absent).
 /// - Inserts (or updates) `bank-description: "<description>"` immediately after
-///   that date metadata whenever the clearing transaction has a non-empty description.
-/// - Replaces the transient account (`Pending*` or `Outstanding*`) on the
-///   primary posting line with the clearing transaction's cleared account.
+///   `donation-date:` whenever the clearing transaction has a non-empty description.
+/// - Replaces the transient account (`Pending*`) on the primary posting line
+///   with the clearing transaction's cleared account.
 pub fn render_combined_transaction(primary: &PendingTx, clearing: &ClearingTx) -> String {
     let eol = if primary.raw_text.contains("\r\n") {
         "\r\n"
@@ -79,12 +78,9 @@ pub fn render_combined_transaction(primary: &PendingTx, clearing: &ClearingTx) -
         }
     }
 
-    // 2. Insert or update `donation-date:` / `expense-date:` with the original transaction date.
-    let original_date_key = match primary.kind {
-        CombineKind::PendingIncome => "donation-date",
-        CombineKind::OutstandingPayment => "expense-date",
-    };
-    let original_date_prefix = format!("{original_date_key}:");
+    // 2. Insert or update `donation-date:` with the original transaction date.
+    let original_date_key = "donation-date";
+    let original_date_prefix = "donation-date:";
     let original_date_line = format!("{indent}{original_date_key}: {}", primary.date);
     let mut meta_end = first_posting_line_idx.min(lines.len());
 
@@ -94,7 +90,7 @@ pub fn render_combined_transaction(primary: &PendingTx, clearing: &ClearingTx) -
 
     for (idx, line) in lines.iter().enumerate().take(meta_end).skip(1) {
         let trimmed = line.trim_start();
-        if trimmed.starts_with(&original_date_prefix) {
+        if trimmed.starts_with(original_date_prefix) {
             existing_date_idx = Some(idx);
         }
         if trimmed.starts_with("deposit-date:") {
