@@ -383,8 +383,9 @@ pub struct ApplySummary {
     pub modified_files: Vec<PathBuf>,
 }
 
-/// Workspace holding loaded pending/outstanding transactions, clearing transactions,
-/// potential duplicate-posting errors, linkable non-combinable pairs, and staged edits.
+/// Workspace holding loaded pending income transactions, deposit clearing
+/// transactions, potential duplicate-posting errors, linkable transient/clearing
+/// pairs (including all outstanding expenses), and staged edits.
 #[derive(Debug)]
 pub struct CombineWorkspace {
     pub root_path: PathBuf,
@@ -408,8 +409,9 @@ pub struct CombineWorkspace {
 
 impl CombineWorkspace {
     /// Load a Beancount ledger (including `include`d files) and extract all
-    /// pending/outstanding transactions, 1-to-1 clearing transactions,
-    /// potential duplicate-posting errors, and unlinked non-combinable pairs.
+    /// pending income transactions, 1-to-1 clearing transactions,
+    /// potential duplicate-posting errors, and unlinked non-combinable pairs
+    /// (including all outstanding expenses/payments).
     pub fn from_beancount(path: PathBuf, account_filter: Option<String>) -> Result<Self> {
         let ledger = LoadedLedger::load(&path)?;
 
@@ -458,28 +460,25 @@ impl CombineWorkspace {
         }
 
         // Pair transient transactions with existing clearing transactions so that
-        // already-cleared asset/Venmo transfers are neither falsely flagged as
-        // duplicate-posting errors nor offered as clearing candidates for unrelated
-        // donor/check combines, while unlinked non-combinable pairs are surfaced
-        // for interactive linking.
+        // already-linked transfers/expenses are excluded from errors and combines,
+        // while unlinked non-combinable pairs (including all outstanding expenses)
+        // are surfaced for interactive linking.
         let pairing = pair_cleared_transients(
             &all_transient_sources,
             &all_clearings,
             &combinable_locations,
         );
 
-        if !pairing.venmo_cleared_outstanding_locs.is_empty() {
-            pending_txs.retain(|p| !pairing.venmo_cleared_outstanding_locs.contains(&p.location));
-        }
-
         let mut clearings = Vec::new();
         let mut linkable_clearings = Vec::new();
         for (idx, c) in all_clearings.into_iter().enumerate() {
             if pairing.unlinked_linkable_clearings.contains(&idx) {
                 linkable_clearings.push(c);
-            } else if !pairing.paired_non_combinable_clearings.contains(&idx)
-                && !(c.kind == CombineKind::OutstandingPayment && is_venmo_clearing(&c))
-            {
+            } else if c.kind == CombineKind::OutstandingPayment {
+                if !pairing.linked_clearings.contains(&idx) {
+                    linkable_clearings.push(c);
+                }
+            } else if !pairing.paired_non_combinable_clearings.contains(&idx) {
                 clearings.push(c);
             }
         }
@@ -489,10 +488,19 @@ impl CombineWorkspace {
         for (idx, tx) in all_transient_sources.into_iter().enumerate() {
             if pairing.unlinked_linkable_transients.contains(&idx) {
                 linkable_txs.push(tx);
-            } else if !pairing.paired_transients.contains(&idx)
-                && direct_txs.iter().any(|d| d.matches_error(&tx))
-            {
-                potential_errors.push(tx);
+            } else if !pairing.paired_transients.contains(&idx) {
+                if direct_txs.iter().any(|d| d.matches_error(&tx)) {
+                    potential_errors.push(tx);
+                } else if tx.kind == CombineKind::OutstandingPayment
+                    && linkable_clearings.iter().any(|c| {
+                        c.kind == tx.kind
+                            && c.transient_account == tx.transient_account
+                            && c.amount == tx.amount
+                            && c.currency == tx.currency
+                    })
+                {
+                    linkable_txs.push(tx);
+                }
             }
         }
 
@@ -1150,16 +1158,6 @@ fn path_filename_contains_venmo(path: &std::path::Path) -> bool {
         .is_some_and(contains_venmo)
 }
 
-fn is_venmo_tx(tx: &Transaction, location: &SourceLocation) -> bool {
-    contains_venmo(tx.narration.as_str())
-        || tx.payee.as_deref().is_some_and(contains_venmo)
-        || tx
-            .postings
-            .iter()
-            .any(|p| contains_venmo(p.value.account.as_str()))
-        || path_filename_contains_venmo(&location.path)
-}
-
 pub(crate) fn is_venmo_transient(tx: &PotentialErrorTx) -> bool {
     contains_venmo(&tx.counterpart_account)
         || contains_venmo(&tx.transient_account)
@@ -1362,10 +1360,10 @@ fn classify_error_match(error_tx: &PotentialErrorTx, direct_tx: &DirectTx) -> Ma
 struct TransientPairingResult {
     /// Indices of transient transactions that already have a legitimate clearing transaction.
     paired_transients: HashSet<usize>,
+    /// Indices of clearing transactions that are already explicitly `^link`ed to a transient transaction.
+    linked_clearings: HashSet<usize>,
     /// Indices of clearing transactions that belong to non-combinable transient transactions.
     paired_non_combinable_clearings: HashSet<usize>,
-    /// Locations of `OutstandingPayment` transactions paired with a Venmo clearing.
-    venmo_cleared_outstanding_locs: HashSet<SourceLocation>,
     /// Indices of non-combinable transient transactions paired with a clearing that do NOT yet share a `^link`.
     unlinked_linkable_transients: HashSet<usize>,
     /// Indices of clearing transactions available for linking with `unlinked_linkable_transients`.
@@ -1380,8 +1378,8 @@ fn pair_cleared_transients(
 ) -> TransientPairingResult {
     let mut paired_transients = HashSet::new();
     let mut used_clearings = HashSet::new();
+    let mut linked_clearings = HashSet::new();
     let mut paired_non_combinable_clearings = HashSet::new();
-    let mut venmo_cleared_outstanding_locs = HashSet::new();
     let mut unlinked_linkable_transients = HashSet::new();
     let mut unlinked_linkable_clearings = HashSet::new();
 
@@ -1402,12 +1400,9 @@ fn pair_cleared_transients(
             if t.links.iter().any(|l| c.links.contains(l)) {
                 paired_transients.insert(t_idx);
                 used_clearings.insert(c_idx);
-                let is_venmo_out = c.kind == CombineKind::OutstandingPayment && is_venmo_clearing(c);
-                if !combinable_locations.contains(&t.location) || is_venmo_out {
+                linked_clearings.insert(c_idx);
+                if !combinable_locations.contains(&t.location) {
                     paired_non_combinable_clearings.insert(c_idx);
-                }
-                if is_venmo_out {
-                    venmo_cleared_outstanding_locs.insert(t.location.clone());
                 }
                 break;
             }
@@ -1469,12 +1464,7 @@ fn pair_cleared_transients(
         }
         paired_transients.insert(cand.transient_idx);
         used_clearings.insert(cand.clearing_idx);
-        let c = &clearings[cand.clearing_idx];
-        let is_venmo_out = c.kind == CombineKind::OutstandingPayment && is_venmo_clearing(c);
-        if is_venmo_out {
-            venmo_cleared_outstanding_locs.insert(transients[cand.transient_idx].location.clone());
-        }
-        if cand.is_non_combinable == 1 || is_venmo_out {
+        if cand.is_non_combinable == 1 {
             paired_non_combinable_clearings.insert(cand.clearing_idx);
             unlinked_linkable_transients.insert(cand.transient_idx);
             unlinked_linkable_clearings.insert(cand.clearing_idx);
@@ -1483,8 +1473,8 @@ fn pair_cleared_transients(
 
     TransientPairingResult {
         paired_transients,
+        linked_clearings,
         paired_non_combinable_clearings,
-        venmo_cleared_outstanding_locs,
         unlinked_linkable_transients,
         unlinked_linkable_clearings,
     }
@@ -1513,10 +1503,10 @@ fn extract_pending(
     let (transient_idx, kind) = transient_postings[0];
     let amount = resolve_posting_amount(&tx.postings, transient_idx)?;
 
+    // Only pending income/donations are combinable; outstanding expenses/payments
+    // are always kept as two separate linked transactions.
     let counterpart_account = match kind {
         CombineKind::PendingIncome => {
-            // Pending income must deposit positive funds into the pending asset account
-            // and originate from an Income:Donor:* account.
             if amount.number <= Decimal::ZERO {
                 return None;
             }
@@ -1527,28 +1517,7 @@ fn extract_pending(
                 .account
                 .to_string()
         }
-        CombineKind::OutstandingPayment => {
-            // Outstanding check/payment credits (negative amount) the outstanding
-            // liability account; exclude Venmo payments and asset-to-asset transfers
-            // (keep those as two separate statement-aligned transactions).
-            if amount.number >= Decimal::ZERO || is_venmo_tx(tx, location) {
-                return None;
-            }
-            tx.postings
-                .iter()
-                .enumerate()
-                .find(|(i, p)| *i != transient_idx && p.value.account.starts_with("Expenses:"))
-                .or_else(|| {
-                    tx.postings
-                        .iter()
-                        .enumerate()
-                        .find(|(i, p)| *i != transient_idx && !p.value.account.starts_with("Assets:"))
-                })?
-                .1
-                .value
-                .account
-                .to_string()
-        }
+        CombineKind::OutstandingPayment => return None,
     };
 
     let transient_posting = &tx.postings[transient_idx];
@@ -1827,17 +1796,19 @@ mod tests {
         let ws = CombineWorkspace::from_beancount(get_test_data_path("standalone.beancount"), None)
             .expect("should load standalone.beancount");
 
-        // 5 pending income + 2 outstanding payments = 7 primary transactions
-        assert_eq!(ws.pending_txs.len(), 7);
-        // 4 deposit clearings + 2 check clearings = 6 clearing transactions
-        assert_eq!(ws.clearings.len(), 6);
+        // 5 pending income transactions remain combinable; 2 outstanding expenses are linkable only.
+        assert_eq!(ws.pending_txs.len(), 5);
+        // 4 deposit clearings for combines; 2 check clearings for separate linking.
+        assert_eq!(ws.clearings.len(), 4);
+        assert_eq!(ws.linkable_txs.len(), 2);
+        assert_eq!(ws.linkable_clearings.len(), 2);
 
-        // First chronologically: AFSC outstanding check ($150) on 2026-09-30.
-        let afsc = &ws.pending_txs[0];
+        // First linkable transaction chronologically: AFSC outstanding check ($150) on 2026-09-30.
+        let afsc = &ws.linkable_txs[0];
         assert_eq!(afsc.kind, CombineKind::OutstandingPayment);
         assert_eq!(afsc.counterpart_account, "Expenses:ContributionsToOthers:AFSC");
         assert_eq!(afsc.amount, Decimal::from(150));
-        let afsc_cands = ws.candidates_for(afsc.id);
+        let afsc_cands = ws.link_candidates_for(afsc.id);
         assert_eq!(afsc_cands.len(), 2);
         // AFSC clearing ranks #1 ahead of another $150 check clearing due to keyword match ("afsc").
         assert_eq!(
@@ -1928,23 +1899,29 @@ mod tests {
     }
 
     #[test]
-    fn test_render_combined_outstanding_check_matches_user_example() {
+    fn test_render_linked_outstanding_check_keeps_transactions_separate() {
         let ws = CombineWorkspace::from_beancount(get_test_data_path("standalone.beancount"), None)
             .expect("should load standalone.beancount");
 
-        let afsc = &ws.pending_txs[0];
-        let clearing_id = ws.candidates_for(afsc.id)[0].clearing_id;
-        let combined = ws
-            .preview_combined(afsc.id, clearing_id)
-            .expect("should preview combined transaction");
+        let afsc = &ws.linkable_txs[0];
+        let clearing_id = ws.link_candidates_for(afsc.id)[0].clearing_id;
+        let linked = ws
+            .preview_link(afsc.id, clearing_id)
+            .expect("should preview linked outstanding check");
 
-        let expected = "\
-2026-10-06 * \"AFSC annual contribution FY26, bill pay confirmation number 7B31XO33\" #cleared
-  expense-date: 2026-09-30
-  bank-description: \"AFSC cleared, 5/3 Online Pymt to American F- ACCT\"
+        assert_eq!(linked.link, "payment-2026-09-30");
+        assert!(!linked.added_venmo_description);
+
+        let expected_expense = "\
+2026-09-30 * \"AFSC annual contribution FY26, bill pay confirmation number 7B31XO33\" #cleared ^payment-2026-09-30
   Expenses:ContributionsToOthers:AFSC 150 USD
-  Assets:OperatingFund:FifthThirdBank:Checking -150 USD";
-        assert_eq!(combined, expected);
+  Liabilities:OperatingFund:FifthThirdBank:OutstandingChecking -150 USD";
+        let expected_clearing = "\
+2026-10-06 * \"AFSC cleared, 5/3 Online Pymt to American F- ACCT\" #cleared ^payment-2026-09-30
+  Assets:OperatingFund:FifthThirdBank:Checking -150 USD
+  Liabilities:OperatingFund:FifthThirdBank:OutstandingChecking 150 USD";
+        assert_eq!(linked.transient_tx, expected_expense);
+        assert_eq!(linked.linked_clearing_tx, expected_clearing);
     }
 
     #[test]
@@ -2082,7 +2059,7 @@ mod tests {
     }
 
     #[test]
-    fn test_apply_staged_outstanding_check_and_reload() {
+    fn test_apply_staged_outstanding_check_links_and_reloads() {
         let dir = tempdir().unwrap();
         let file = dir.path().join("outstanding.beancount");
         let original = "\
@@ -2101,13 +2078,17 @@ mod tests {
         fs::write(&file, original).unwrap();
 
         let mut ws = CombineWorkspace::from_beancount(file.clone(), None).unwrap();
-        assert_eq!(ws.pending_txs.len(), 1);
-        assert_eq!(ws.clearings.len(), 1);
+        assert!(ws.pending_txs.is_empty());
+        assert!(ws.clearings.is_empty());
+        assert_eq!(ws.linkable_txs.len(), 1);
+        assert_eq!(ws.linkable_clearings.len(), 1);
 
-        let cid = ws.candidates_for(0)[0].clearing_id;
-        ws.stage(0, cid).unwrap();
+        let cid = ws.link_candidates_for(0)[0].clearing_id;
+        let link = ws.stage_link(0, cid).unwrap();
+        assert_eq!(link, "payment-2026-09-30");
         let summary = ws.apply_staged().unwrap();
-        assert_eq!(summary.combined_count, 1);
+        assert_eq!(summary.combined_count, 0);
+        assert_eq!(summary.linked_count, 1);
 
         let updated = fs::read_to_string(&file).unwrap();
         let expected = "\
@@ -2115,17 +2096,21 @@ mod tests {
 2026-01-01 open Liabilities:OperatingFund:FifthThirdBank:OutstandingChecking USD
 2026-01-01 open Expenses:ContributionsToOthers:AFSC USD
 
-2026-10-06 * \"AFSC annual contribution FY26, bill pay confirmation number 7B31XO33\" #cleared
-  expense-date: 2026-09-30
-  bank-description: \"AFSC cleared, 5/3 Online Pymt to American F- ACCT\"
+2026-09-30 * \"AFSC annual contribution FY26, bill pay confirmation number 7B31XO33\" #cleared ^payment-2026-09-30
   Expenses:ContributionsToOthers:AFSC 150 USD
+  Liabilities:OperatingFund:FifthThirdBank:OutstandingChecking -150 USD
+
+2026-10-06 * \"AFSC cleared, 5/3 Online Pymt to American F- ACCT\" #cleared ^payment-2026-09-30
   Assets:OperatingFund:FifthThirdBank:Checking -150 USD
+  Liabilities:OperatingFund:FifthThirdBank:OutstandingChecking 150 USD
 ";
         assert_eq!(updated, expected);
 
         ws.reload().unwrap();
         assert!(ws.pending_txs.is_empty());
         assert!(ws.clearings.is_empty());
+        assert!(ws.linkable_txs.is_empty());
+        assert!(ws.linkable_clearings.is_empty());
     }
 
     #[test]
@@ -2264,10 +2249,12 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(ws.pending_txs.len(), 2);
-        assert_eq!(ws.clearings.len(), 2);
+        assert!(ws.pending_txs.is_empty());
+        assert!(ws.clearings.is_empty());
+        assert_eq!(ws.linkable_txs.len(), 2);
+        assert_eq!(ws.linkable_clearings.len(), 2);
         assert!(
-            ws.pending_txs
+            ws.linkable_txs
                 .iter()
                 .all(|t| t.kind == CombineKind::OutstandingPayment)
         );
@@ -2774,5 +2761,41 @@ include \"fifththird.beancount\"
         assert!(ws.linkable_txs.is_empty());
         assert!(ws.pending_txs.is_empty());
         assert!(ws.clearings.is_empty());
+    }
+
+    #[test]
+    fn test_ambiguous_and_late_outstanding_checks_appear_as_linkable() {
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("ambiguous_checks.beancount");
+        fs::write(
+            &file,
+            "\
+2026-01-01 open Assets:OperatingFund:FifthThirdBank:Checking USD
+2026-01-01 open Liabilities:OperatingFund:FifthThirdBank:OutstandingChecking USD
+2026-01-01 open Expenses:Utilities:Electric USD
+
+; Two $150 checks, only one $150 clearing (over 90 days after the first check).
+2026-01-01 * \"check # 1001\"
+  Expenses:Utilities:Electric 150 USD
+  Liabilities:OperatingFund:FifthThirdBank:OutstandingChecking -150 USD
+
+2026-05-01 * \"check # 1002\"
+  Expenses:Utilities:Electric 150 USD
+  Liabilities:OperatingFund:FifthThirdBank:OutstandingChecking -150 USD
+
+2026-05-05 * \"Check # 1001\"
+  Assets:OperatingFund:FifthThirdBank:Checking -150 USD
+  Liabilities:OperatingFund:FifthThirdBank:OutstandingChecking 150 USD
+",
+        )
+        .unwrap();
+
+        let ws = CombineWorkspace::from_beancount(file, None).unwrap();
+        assert!(ws.pending_txs.is_empty());
+        assert!(ws.clearings.is_empty());
+        assert_eq!(ws.linkable_txs.len(), 2);
+        assert_eq!(ws.linkable_clearings.len(), 1);
+        assert_eq!(ws.link_candidates_for(0).len(), 1);
+        assert_eq!(ws.link_candidates_for(1).len(), 1);
     }
 }
