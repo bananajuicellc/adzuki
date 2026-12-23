@@ -21,14 +21,31 @@ use std::{io, path::PathBuf};
 
 const EMAIL_SUBJECT: &str = "Contribution Acknowledgement from Northside Friends Meeting";
 
-fn wrap_text(text: &str, max_width: usize) -> Vec<String> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WrappedLine {
+    text: String,
+    /// `true` if this line was soft-wrapped onto the next line (replacing a space),
+    /// `false` if it ended at an explicit newline or the end of the text.
+    soft_wrapped: bool,
+}
+
+fn wrap_text(text: &str, max_width: usize) -> Vec<WrappedLine> {
     if max_width == 0 {
-        return text.lines().map(String::from).collect();
+        return text
+            .lines()
+            .map(|line| WrappedLine {
+                text: line.to_string(),
+                soft_wrapped: false,
+            })
+            .collect();
     }
     let mut wrapped = Vec::new();
     for line in text.lines() {
         if line.is_empty() {
-            wrapped.push(String::new());
+            wrapped.push(WrappedLine {
+                text: String::new(),
+                soft_wrapped: false,
+            });
             continue;
         }
         let mut current = String::new();
@@ -43,16 +60,18 @@ fn wrap_text(text: &str, max_width: usize) -> Vec<String> {
                 current.push_str(word);
                 current_len += 1 + word_len;
             } else {
-                wrapped.push(current);
+                wrapped.push(WrappedLine {
+                    text: current,
+                    soft_wrapped: true,
+                });
                 current = word.to_string();
                 current_len = word_len;
             }
         }
-        if !current.is_empty() {
-            wrapped.push(current);
-        } else {
-            wrapped.push(String::new());
-        }
+        wrapped.push(WrappedLine {
+            text: current,
+            soft_wrapped: false,
+        });
     }
     wrapped
 }
@@ -86,6 +105,7 @@ struct TextPos {
 struct SelectableBox {
     title: &'static str,
     state: ScrollableContentState,
+    soft_wrapped: Vec<bool>,
     area: Rect,
     selection: Option<(TextPos, TextPos)>,
 }
@@ -95,9 +115,26 @@ impl SelectableBox {
         Self {
             title,
             state: ScrollableContentState::empty(),
+            soft_wrapped: Vec::new(),
             area: Rect::default(),
             selection: None,
         }
+    }
+
+    fn set_lines(&mut self, lines: Vec<String>) {
+        self.soft_wrapped = vec![false; lines.len()];
+        self.state.set_lines(lines);
+    }
+
+    fn set_wrapped_lines(&mut self, wrapped: Vec<WrappedLine>) {
+        let mut lines = Vec::with_capacity(wrapped.len());
+        let mut soft_wrapped = Vec::with_capacity(wrapped.len());
+        for line in wrapped {
+            lines.push(line.text);
+            soft_wrapped.push(line.soft_wrapped);
+        }
+        self.soft_wrapped = soft_wrapped;
+        self.state.set_lines(lines);
     }
 
     fn inner_area(&self) -> Rect {
@@ -176,19 +213,27 @@ impl SelectableBox {
             return Some(line);
         }
 
-        let mut selected_lines = Vec::with_capacity(end_line - start.line + 1);
-        selected_lines.push(
-            lines[start.line]
-                .chars()
-                .skip(start.col)
-                .collect::<String>(),
-        );
-        for line in &lines[start.line + 1..end_line] {
-            selected_lines.push(line.clone());
-        }
-        selected_lines.push(lines[end_line].chars().take(end.col).collect::<String>());
+        let mut out = String::new();
+        for line_idx in start.line..=end_line {
+            if line_idx > start.line {
+                let prev_soft_wrapped = self
+                    .soft_wrapped
+                    .get(line_idx - 1)
+                    .copied()
+                    .unwrap_or(false);
+                out.push(if prev_soft_wrapped { ' ' } else { '\n' });
+            }
 
-        Some(selected_lines.join("\n"))
+            if line_idx == start.line {
+                out.extend(lines[line_idx].chars().skip(start.col));
+            } else if line_idx == end_line {
+                out.extend(lines[line_idx].chars().take(end.col));
+            } else {
+                out.push_str(&lines[line_idx]);
+            }
+        }
+
+        Some(out)
     }
 
     fn render(&mut self, frame: &mut Frame, area: Rect, is_focused: bool) {
@@ -265,7 +310,7 @@ impl App {
 
         let mut to_box = SelectableBox::new("To");
         let mut subject_box = SelectableBox::new("Subject");
-        subject_box.state.set_lines(vec![EMAIL_SUBJECT.to_string()]);
+        subject_box.set_lines(vec![EMAIL_SUBJECT.to_string()]);
         let mut body_box = SelectableBox::new("Email Body");
 
         to_box
@@ -437,22 +482,19 @@ impl App {
         if let Some(ack) = self.selected_acknowledgement() {
             let email_addr = ack.email.clone().unwrap_or_default();
             let rendered = email::render_email(ack);
-            self.to_box.state.set_lines(vec![email_addr]);
-            self.body_box.state.set_lines(wrap_text(&rendered, width));
+            self.to_box.set_lines(vec![email_addr]);
+            self.body_box.set_wrapped_lines(wrap_text(&rendered, width));
             let new_width = self.body_box.inner_area().width as usize;
             if new_width != width && new_width > 0 {
                 self.last_wrap_width = new_width;
                 self.body_box
-                    .state
-                    .set_lines(wrap_text(&rendered, new_width));
+                    .set_wrapped_lines(wrap_text(&rendered, new_width));
             }
         } else {
-            self.to_box.state.set_lines(Vec::new());
-            self.body_box.state.set_lines(Vec::new());
+            self.to_box.set_lines(Vec::new());
+            self.body_box.set_lines(Vec::new());
         }
-        self.subject_box
-            .state
-            .set_lines(vec![EMAIL_SUBJECT.to_string()]);
+        self.subject_box.set_lines(vec![EMAIL_SUBJECT.to_string()]);
     }
 
     fn select_account_index(&mut self, index: usize) {
@@ -1437,18 +1479,98 @@ mod tests {
 
     #[test]
     fn test_wrap_text() {
-        let text = "Greetings Friend,\n\nThis letter gratefully acknowledges receipt of your contribution.";
+        let text = "Greetings Friend,\n\nThis letter gratefully acknowledges receipt of your contribution.\n\nTimothy Sweña\nTreasurer";
         let wrapped = wrap_text(text, 25);
         assert_eq!(
             wrapped,
             vec![
-                "Greetings Friend,",
-                "",
-                "This letter gratefully",
-                "acknowledges receipt of",
-                "your contribution.",
+                WrappedLine {
+                    text: "Greetings Friend,".to_string(),
+                    soft_wrapped: false,
+                },
+                WrappedLine {
+                    text: "".to_string(),
+                    soft_wrapped: false,
+                },
+                WrappedLine {
+                    text: "This letter gratefully".to_string(),
+                    soft_wrapped: true,
+                },
+                WrappedLine {
+                    text: "acknowledges receipt of".to_string(),
+                    soft_wrapped: true,
+                },
+                WrappedLine {
+                    text: "your contribution.".to_string(),
+                    soft_wrapped: false,
+                },
+                WrappedLine {
+                    text: "".to_string(),
+                    soft_wrapped: false,
+                },
+                WrappedLine {
+                    text: "Timothy Sweña".to_string(),
+                    soft_wrapped: false,
+                },
+                WrappedLine {
+                    text: "Treasurer".to_string(),
+                    soft_wrapped: false,
+                },
             ]
         );
+    }
+
+    #[test]
+    fn test_selected_text_omits_soft_wrap_newlines_and_preserves_explicit_newlines() {
+        let text = "Greetings Friend,\n\nThis letter gratefully acknowledges receipt of your contribution.\n\nTimothy Sweña\nTreasurer";
+        let mut app = App::new();
+        app.body_box.set_wrapped_lines(wrap_text(text, 25));
+
+        // Ctrl+A copies the unwrapped paragraph while preserving paragraph and explicit newlines.
+        app.select_all();
+        assert_eq!(app.selected_text().as_deref(), Some(text));
+
+        // Partial selection spanning soft-wrapped lines joins with spaces.
+        app.body_box.selection = Some((
+            TextPos { line: 2, col: 12 }, // "gratefully"
+            TextPos { line: 4, col: 4 },  // "your"
+        ));
+        assert_eq!(
+            app.selected_text().as_deref(),
+            Some("gratefully acknowledges receipt of your")
+        );
+
+        // Partial selection spanning both a soft wrap and an explicit paragraph break.
+        app.body_box.selection = Some((
+            TextPos { line: 3, col: 13 }, // "receipt of"
+            TextPos { line: 7, col: 9 },  // "Treasurer"
+        ));
+        assert_eq!(
+            app.selected_text().as_deref(),
+            Some("receipt of your contribution.\n\nTimothy Sweña\nTreasurer")
+        );
+    }
+
+    #[test]
+    fn test_select_all_rendered_email_omits_wrap_newlines() {
+        let acks = Acknowledgements::from_beancount(get_test_data_path("standalone.beancount"))
+            .expect("should load standalone.beancount");
+        let mut app = App::with_acknowledgements(acks);
+
+        app.body_box.area = Rect::new(0, 0, 40, 20);
+        app.update_current_email();
+
+        let ack = app.selected_acknowledgement().unwrap();
+        let expected = email::render_email(ack);
+        let expected = expected.strip_suffix('\n').unwrap_or(&expected);
+
+        assert!(
+            app.body_box.state.lines().len() > expected.lines().count(),
+            "expected email body to wrap across additional lines"
+        );
+
+        app.select_all();
+        assert_eq!(app.selected_text().as_deref(), Some(expected));
     }
 
     #[test]
