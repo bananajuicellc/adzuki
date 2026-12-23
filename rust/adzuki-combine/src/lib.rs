@@ -903,69 +903,6 @@ impl CombineWorkspace {
         matches
     }
 
-    /// Auto-stage every unstaged transaction that has a strictly unique,
-    /// unambiguous 1-to-1 `ExactDepositDate` match (meaning only one clearing
-    /// transaction matches that transaction's `deposit-date`+amount+account,
-    /// AND no other unstaged transaction also claims that clearing transaction
-    /// as an `ExactDepositDate` match).
-    ///
-    /// Returns the number of newly staged pairs.
-    pub fn auto_stage_exact_matches(&mut self) -> usize {
-        let mut exact_claims_per_clearing: HashMap<usize, Vec<usize>> = HashMap::new();
-        let mut exact_matches_per_pending: HashMap<usize, Vec<usize>> = HashMap::new();
-
-        for primary in &self.pending_txs {
-            if self.staged_clearing_for(primary.id).is_some()
-                || self.is_location_staged(&primary.location)
-            {
-                continue;
-            }
-            let exact: Vec<usize> = self
-                .candidates_for(primary.id)
-                .into_iter()
-                .filter(|m| m.reason == MatchReason::ExactDepositDate)
-                .map(|m| m.clearing_id)
-                .collect();
-            for &cid in &exact {
-                exact_claims_per_clearing
-                    .entry(cid)
-                    .or_default()
-                    .push(primary.id);
-            }
-            if !exact.is_empty() {
-                exact_matches_per_pending.insert(primary.id, exact);
-            }
-        }
-
-        let mut to_stage = Vec::new();
-        let mut claimed_clearings = HashSet::new();
-
-        for primary in &self.pending_txs {
-            let Some(exact_cids) = exact_matches_per_pending.get(&primary.id) else {
-                continue;
-            };
-            if exact_cids.len() != 1 {
-                continue;
-            }
-            let cid = exact_cids[0];
-            if exact_claims_per_clearing
-                .get(&cid)
-                .is_some_and(|claimants| claimants.len() == 1)
-                && claimed_clearings.insert(cid)
-            {
-                to_stage.push((primary.id, cid));
-            }
-        }
-
-        let mut count = 0;
-        for (pending_id, clearing_id) in to_stage {
-            if self.stage(pending_id, clearing_id).is_ok() {
-                count += 1;
-            }
-        }
-        count
-    }
-
     /// Preview the combined transaction text for a primary + clearing pair.
     pub fn preview_combined(&self, pending_id: usize, clearing_id: usize) -> Option<String> {
         let primary = self.pending_txs.get(pending_id)?;
@@ -1975,58 +1912,6 @@ mod tests {
     }
 
     #[test]
-    fn test_auto_stage_only_stages_unambiguous_exact_matches() {
-        let mut ws =
-            CombineWorkspace::from_beancount(get_test_data_path("standalone.beancount"), None)
-                .expect("should load standalone.beancount");
-
-        let count = ws.auto_stage_exact_matches();
-        assert_eq!(count, 1);
-        assert_eq!(ws.staged_count(), 1);
-        let julie_id = ws
-            .pending_txs
-            .iter()
-            .find(|t| t.counterpart_account == "Income:Donor:LiangJulie" && t.amount == Decimal::from(20))
-            .unwrap()
-            .id;
-        assert!(ws.staged_clearing_for(julie_id).is_some());
-    }
-
-    #[test]
-    fn test_auto_stage_skips_ambiguous_exact_deposit_date_matches() {
-        let dir = tempdir().unwrap();
-        let file = dir.path().join("ambiguous.beancount");
-        fs::write(
-            &file,
-            "\
-2026-01-01 open Assets:OperatingFund:FifthThirdBank:PendingChecking USD
-2026-01-01 open Assets:OperatingFund:FifthThirdBank:Checking USD
-2026-01-01 open Income:Donor:Alice USD
-2026-01-01 open Income:Donor:Bob USD
-
-2026-10-23 * \"check 1\"
-  deposit-date: 2026-10-30
-  Income:Donor:Alice -20 USD
-  Assets:OperatingFund:FifthThirdBank:PendingChecking 20 USD
-
-2026-10-24 * \"check 2\"
-  deposit-date: 2026-10-30
-  Income:Donor:Bob -20 USD
-  Assets:OperatingFund:FifthThirdBank:PendingChecking 20 USD
-
-2026-10-30 * \"mobile deposit\"
-  Assets:OperatingFund:FifthThirdBank:PendingChecking -20 USD
-  Assets:OperatingFund:FifthThirdBank:Checking 20 USD
-",
-        )
-        .unwrap();
-
-        let mut ws = CombineWorkspace::from_beancount(file, None).unwrap();
-        assert_eq!(ws.auto_stage_exact_matches(), 0);
-        assert_eq!(ws.staged_count(), 0);
-    }
-
-    #[test]
     fn test_staging_removes_clearing_from_other_candidates() {
         let mut ws =
             CombineWorkspace::from_beancount(get_test_data_path("standalone.beancount"), None)
@@ -2134,7 +2019,7 @@ mod tests {
         fs::write(&file, original).unwrap();
 
         let mut ws = CombineWorkspace::from_beancount(file.clone(), None).unwrap();
-        assert_eq!(ws.auto_stage_exact_matches(), 1);
+        ws.stage(0, 0).unwrap();
         let summary = ws.apply_staged().unwrap();
         assert_eq!(summary.combined_count, 1);
         assert_eq!(summary.modified_files.len(), 1);
@@ -2182,7 +2067,7 @@ mod tests {
         let mut ws = CombineWorkspace::from_beancount(file.clone(), None).unwrap();
         assert_eq!(ws.pending_txs.len(), 1);
         assert_eq!(ws.clearings.len(), 1);
-        assert_eq!(ws.auto_stage_exact_matches(), 1);
+        ws.stage(0, 0).unwrap();
         ws.apply_staged().unwrap();
 
         let updated = fs::read_to_string(&file).unwrap();
@@ -2218,8 +2103,11 @@ mod tests {
         assert_eq!(ws.pending_txs.len(), 2);
         assert_eq!(ws.clearings.len(), 2);
 
-        let staged = ws.auto_stage_exact_matches();
-        assert_eq!(staged, 2);
+        for pending_id in 0..ws.pending_txs.len() {
+            let cid = ws.candidates_for(pending_id)[0].clearing_id;
+            ws.stage(pending_id, cid).unwrap();
+        }
+        assert_eq!(ws.staged_count(), 2);
 
         let summary = ws.apply_staged().unwrap();
         assert_eq!(summary.combined_count, 2);
@@ -2513,7 +2401,11 @@ mod tests {
         assert!(ws.potential_errors.is_empty());
         assert_eq!(ws.pending_txs.len(), 1);
         assert_eq!(ws.clearings.len(), 1);
-        assert_eq!(ws.auto_stage_exact_matches(), 1);
+        let cands = ws.candidates_for(0);
+        assert_eq!(cands.len(), 1);
+        assert_eq!(cands[0].reason, MatchReason::ExactDepositDate);
+        ws.stage(0, cands[0].clearing_id).unwrap();
+        assert_eq!(ws.staged_count(), 1);
     }
 
     #[test]

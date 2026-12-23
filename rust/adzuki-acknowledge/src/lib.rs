@@ -351,18 +351,6 @@ impl Acknowledgements {
         }
     }
 
-    /// Stage every unstaged transaction across all donors. Returns the number
-    /// newly staged.
-    pub fn stage_all(&mut self) -> usize {
-        let mut added = 0;
-        for tx in &self.transactions {
-            if self.staged.insert(tx.id) {
-                added += 1;
-            }
-        }
-        added
-    }
-
     /// Preview the transaction text with `#acknowledged` added to its header.
     pub fn preview_acknowledged(&self, tx_id: usize) -> Option<String> {
         let tx = self.transactions.get(tx_id)?;
@@ -617,7 +605,7 @@ mod tests {
 
         let mut ws = Acknowledgements::from_beancount(file.clone()).unwrap();
         assert_eq!(ws.total_transaction_count(), 1);
-        assert_eq!(ws.stage_all(), 1);
+        assert!(ws.stage_transaction(0).unwrap());
         ws.apply_staged().unwrap();
 
         let updated = fs::read_to_string(&file).unwrap();

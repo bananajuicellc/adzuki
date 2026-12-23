@@ -683,24 +683,6 @@ impl App {
         }
     }
 
-    fn stage_all(&mut self) {
-        let added = self.acknowledgements.stage_all();
-        if added > 0 {
-            self.set_status(
-                StatusLevel::Success,
-                format!(
-                    "Staged {added} remaining transaction(s) ({} staged total). Press 'w' to write.",
-                    self.acknowledgements.staged_count()
-                ),
-            );
-        } else {
-            self.set_status(
-                StatusLevel::Info,
-                "All unacknowledged transactions are already staged.",
-            );
-        }
-    }
-
     fn sync_after_reload(&mut self, previous_account: Option<String>, previous_idx: Option<usize>) {
         self.accounts = self
             .acknowledgements
@@ -857,7 +839,6 @@ impl App {
             KeyCode::Enter => self.toggle_stage_selected_donor(),
             KeyCode::Char(' ') => self.toggle_stage_selected_tx(),
             KeyCode::Char('u') | KeyCode::Backspace => self.unstage_selected(),
-            KeyCode::Char('a') => self.stage_all(),
             KeyCode::Char('w') => self.write_staged(),
             KeyCode::Char('r') => self.reload_ledger(false),
             KeyCode::Char('R') => self.reload_ledger(true),
@@ -1199,8 +1180,6 @@ impl App {
             Span::raw(": Stage donor  "),
             Span::styled("Space", Style::default().add_modifier(Modifier::BOLD)),
             Span::raw(": Toggle tx  "),
-            Span::styled("a", Style::default().add_modifier(Modifier::BOLD)),
-            Span::raw(": Stage all  "),
             Span::styled("u", Style::default().add_modifier(Modifier::BOLD)),
             Span::raw(": Unstage  "),
             Span::styled("w", Style::default().add_modifier(Modifier::BOLD)),
@@ -1578,6 +1557,10 @@ mod tests {
         let acks = Acknowledgements::from_beancount(get_test_data_path("standalone.beancount"))
             .expect("should load standalone.beancount");
         let mut app = App::with_acknowledgements(acks);
+
+        // Pressing 'a' should not stage anything (no accidental stage-all).
+        app.handle_key(key(KeyCode::Char('a')));
+        assert_eq!(app.acknowledgements.staged_count(), 0);
 
         // Start on KowalskiJan (1 tx). Pressing Enter stages all txs for donor and advances to PérezJuan.
         assert_eq!(app.selected_account(), Some("Income:Donor:KowalskiJan"));

@@ -453,25 +453,6 @@ impl App {
         }
     }
 
-    fn auto_stage_exact(&mut self) {
-        let added = self.workspace.auto_stage_exact_matches();
-        self.refresh_candidates();
-        if added > 0 {
-            self.set_status(
-                StatusLevel::Success,
-                format!(
-                    "Auto-staged {added} unambiguous exact deposit-date match(es) ({} staged total). Press 'w' to write.",
-                    self.workspace.staged_count()
-                ),
-            );
-        } else {
-            self.set_status(
-                StatusLevel::Info,
-                "No additional unambiguous exact deposit-date matches to auto-stage.",
-            );
-        }
-    }
-
     fn rebuild_after_reload(&mut self, preserve_selection: bool) {
         self.entries = build_entries(&self.workspace);
         if self.entries.is_empty() {
@@ -595,7 +576,6 @@ impl App {
                 self.toggle_stage_selected()
             }
             KeyCode::Char('u') | KeyCode::Backspace => self.unstage_selected(),
-            KeyCode::Char('a') => self.auto_stage_exact(),
             KeyCode::Char('w') => self.write_staged(),
             KeyCode::Char('r') => self.reload_ledger(false),
             KeyCode::Char('R') => self.reload_ledger(true),
@@ -1547,8 +1527,6 @@ impl App {
             Span::raw(": Candidate  "),
             Span::styled("Enter/Space", Style::default().add_modifier(Modifier::BOLD)),
             Span::raw(": Stage/Unstage  "),
-            Span::styled("a", Style::default().add_modifier(Modifier::BOLD)),
-            Span::raw(": Auto-stage exact  "),
             Span::styled("w", Style::default().add_modifier(Modifier::BOLD)),
             Span::raw(": Write  "),
             Span::styled("r", Style::default().add_modifier(Modifier::BOLD)),
@@ -1664,7 +1642,11 @@ mod tests {
             .expect("should load standalone.beancount");
         let mut app = App::new(ws);
 
+        // Pressing 'a' should not stage anything (no accidental auto-stage).
         app.handle_key(key(KeyCode::Char('a')));
+        assert_eq!(app.workspace.staged_count(), 0);
+
+        app.handle_key(key(KeyCode::Enter));
         assert_eq!(app.workspace.staged_count(), 1);
 
         app.handle_key(key(KeyCode::Char('Q')));
